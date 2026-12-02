@@ -1,0 +1,27 @@
+[Unit]
+Description=Cryochamber Isolated Public Chamber Daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=REPLACE_WITH_PUBLIC_CHAMBER_USER
+Group=REPLACE_WITH_PUBLIC_CHAMBER_USER
+WorkingDirectory=REPLACE_WITH_PUBLIC_CHAMBER_PATH
+Environment="HOME=REPLACE_WITH_PUBLIC_USER_HOME"
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/usr/local/bin/cryo daemon
+Restart=on-failure
+RestartSec=5s
+StandardOutput=append:REPLACE_WITH_PUBLIC_CHAMBER_PATH/cryo.log
+StandardError=append:REPLACE_WITH_PUBLIC_CHAMBER_PATH/cryo.log
+
+# Kernel-level mount namespace isolation: block internal chamber, host credentials, and host drives.
+ProtectSystem=strict
+ReadWritePaths=REPLACE_WITH_PUBLIC_CHAMBER_PATH REPLACE_WITH_PUBLIC_USER_HOME/.codex
+InaccessiblePaths=REPLACE_WITH_ABSOLUTE_CHAMBER_PATH /root /mnt/c /mnt/d
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
