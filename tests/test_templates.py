@@ -17,6 +17,7 @@ class TemplateTests(unittest.TestCase):
             "templates/systemd/feishu-connector.service",
             "templates/systemd/cryo-public-chamber.service",
             "templates/supervisord/feishu-connector.conf",
+            "templates/scripts/codex-cryo-wrapper.sh",
             "templates/windows/install-wsl2-keepalive.ps1",
             "templates/crontab.active-node.example",
             "templates/ssh/config.example",
