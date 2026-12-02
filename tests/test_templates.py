@@ -15,7 +15,9 @@ class TemplateTests(unittest.TestCase):
         required = [
             ".env.example",
             "templates/systemd/feishu-connector.service",
+            "templates/systemd/cryo-public-chamber.service",
             "templates/supervisord/feishu-connector.conf",
+            "templates/windows/install-wsl2-keepalive.ps1",
             "templates/crontab.active-node.example",
             "templates/ssh/config.example",
             "templates/ssh/known-hosts-setup.sh",
@@ -45,7 +47,8 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(connector_vars - names, set())
         defaults = {
             "OUTBOX_POLL_SEC", "DEADLETTER_AFTER_SEC", "MAX_REPLY_CHARS",
-            "FEISHU_CONTEXT_MESSAGES",
+            "FEISHU_CONTEXT_MESSAGES", "FEISHU_ACK_REACTION_EMOJI",
+            "PUBLIC_CHAMBER_USER",
             "LARK_CLI_IDENTITY", "FEISHU_SCAN_AS_PRIMARY", "FEISHU_SCAN_AS_FALLBACK",
         }
         for line in env_text.splitlines():

@@ -113,6 +113,7 @@ claim & fast first reply → orient → work / offload → record → TODO → h
 
 ## Detailed guides
 
+- [Dual-chamber OS isolation & production architecture](docs/architecture-dual-chamber.md)
 - [Setup and service templates](docs/setup-guide.md)
 - [Feishu app, identities, scopes, and routing](docs/feishu-routing.md)
 - [Sanitized prompt template](docs/sanitized-prompt.md)

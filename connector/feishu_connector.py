@@ -23,6 +23,7 @@ Configuration is environment-only; see .env.example.
 import hashlib
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -35,6 +36,16 @@ INBOX = os.path.join(CHAMBER, "messages", "inbox")
 OUTBOX = os.path.join(CHAMBER, "messages", "outbox")
 ARCHIVE = os.path.join(OUTBOX, "archive")
 QUARANTINE = os.path.join(OUTBOX, "quarantine")
+PUBLIC_CHAMBER = os.path.abspath(ENV.get("PUBLIC_CHAMBER_DIR")) if ENV.get("PUBLIC_CHAMBER_DIR") else ""
+PUBLIC_INBOX = os.path.join(PUBLIC_CHAMBER, "messages", "inbox") if PUBLIC_CHAMBER else ""
+PUBLIC_OUTBOX = os.path.join(PUBLIC_CHAMBER, "messages", "outbox") if PUBLIC_CHAMBER else ""
+PUBLIC_ARCHIVE = os.path.join(PUBLIC_OUTBOX, "archive") if PUBLIC_CHAMBER else ""
+PUBLIC_QUARANTINE = os.path.join(PUBLIC_OUTBOX, "quarantine") if PUBLIC_CHAMBER else ""
+PUBLIC_OPERATOR_DM = os.path.join(PUBLIC_CHAMBER, "messages", "operator_dm") if PUBLIC_CHAMBER else ""
+PUBLIC_CHAMBER_USER = ENV.get("PUBLIC_CHAMBER_USER", "").strip()
+INTERNAL_CHAT_IDS = {c.strip() for c in ENV.get("INTERNAL_CHAT_IDS", "").split(",") if c.strip()}
+PUBLIC_CHAT_IDS = {c.strip() for c in ENV.get("PUBLIC_CHAT_IDS", "").split(",") if c.strip()}
+OPERATOR_OPEN_ID = ENV.get("OPERATOR_OPEN_ID", "").strip()
 STATE = os.path.abspath(ENV.get("CONNECTOR_STATE_DIR", os.path.join(CHAMBER, ".connector")))
 LEDGER = os.path.join(STATE, "ledger")
 SEEN = os.path.join(STATE, "seen")
@@ -44,13 +55,17 @@ CRYO_AGENT = ENV.get("CRYO_AGENT", "cryo-agent")
 BOT_NAME = ENV.get("FEISHU_BOT_NAME", "")
 BOT_OPEN_ID = ENV.get("FEISHU_BOT_OPEN_ID", "")
 SIGNATURE = ENV.get("BOT_SIGNATURE", "")
+INTERNAL_SIGNATURE = ENV.get("INTERNAL_BOT_SIGNATURE", "")
+PUBLIC_SIGNATURE = ENV.get("PUBLIC_BOT_SIGNATURE", "")
 POLL_SEC = float(ENV.get("OUTBOX_POLL_SEC", "2"))
 DEADLETTER_AFTER_SEC = int(ENV.get("DEADLETTER_AFTER_SEC", "900"))
 MAX_REPLY_CHARS = int(ENV.get("MAX_REPLY_CHARS", "20000"))
 CONTEXT_MESSAGES = max(0, min(50, int(ENV.get("FEISHU_CONTEXT_MESSAGES", "0"))))
+ACK_REACTION_EMOJI = ENV.get("FEISHU_ACK_REACTION_EMOJI", "").strip()
 CONTEXT_ITEM_CHARS = 300
 QUOTED_MAX_CHARS = 500
 SOURCE = "feishu"
+_ROUTE_CACHE = {}
 
 CHAT_RE = re.compile(r"^oc_[A-Za-z0-9]+$")
 MSG_RE = re.compile(r"^om_[A-Za-z0-9]+$")
@@ -119,8 +134,57 @@ def _atomic_write(path, data, mode=0o600):
 def _ensure_dirs():
     for d in (INBOX, OUTBOX, ARCHIVE, QUARANTINE):
         os.makedirs(d, exist_ok=True)
+    if PUBLIC_CHAMBER:
+        for d in (PUBLIC_INBOX, PUBLIC_OUTBOX, PUBLIC_ARCHIVE, PUBLIC_QUARANTINE, PUBLIC_OPERATOR_DM):
+            os.makedirs(d, exist_ok=True)
     for d in (STATE, LEDGER, SEEN):
         os.makedirs(d, mode=0o700, exist_ok=True)
+
+
+def _chown_if_public(path):
+    if not PUBLIC_CHAMBER_USER:
+        return
+    try:
+        pw = pwd.getpwnam(PUBLIC_CHAMBER_USER)
+        os.chown(path, pw.pw_uid, pw.pw_gid)
+    except (KeyError, PermissionError, OSError):
+        pass
+
+
+def route_for_event(ev):
+    """Fail-closed routing between 'internal' (trusted workspace) and 'public' (isolated chamber)."""
+    if not PUBLIC_CHAMBER:
+        return "internal"
+    chat = ev.get("chat_id") or ""
+    chat_type = ev.get("chat_type") or ""
+    sender = ev.get("sender_id") or ""
+
+    if chat in PUBLIC_CHAT_IDS:
+        return "public"
+    if chat in INTERNAL_CHAT_IDS:
+        return "internal"
+
+    cache_key = f"{chat_type}:{chat}:{sender}" if chat_type == "p2p" else f"group:{chat}"
+    if cache_key in _ROUTE_CACHE:
+        return _ROUTE_CACHE[cache_key]
+
+    route = "public"  # fail-closed default for any unverified/external chat
+    if chat_type == "p2p":
+        if OPERATOR_OPEN_ID and sender == OPERATOR_OPEN_ID:
+            route = "internal"
+        elif OPEN_ID_RE.match(sender):
+            info = _lark_json("api", "GET", f"/open-apis/contact/v3/users/{sender}", "--as", "bot", timeout=10)
+            user = ((info or {}).get("data") or {}).get("user") if isinstance(info, dict) else None
+            if isinstance(user, dict) and user.get("open_id") == sender:
+                route = "internal"
+    elif CHAT_RE.match(chat):
+        info = _lark_json("api", "GET", f"/open-apis/im/v1/chats/{chat}", "--as", "bot", timeout=10)
+        data = (info or {}).get("data") if isinstance(info, dict) else None
+        if isinstance(data, dict) and data.get("external") is False:
+            route = "internal"
+
+    _ROUTE_CACHE[cache_key] = route
+    return route
 
 
 # ---------------------------------------------------------------- inbound
@@ -390,8 +454,10 @@ def write_inbox(ev):
     thread_id = str(ev.get("thread_id") or "").strip()
     mention_pairs = _extract_mentions(ev)
     convo_kind, convo_msgs, quoted = _conversation_context(ev, chat, mid)
+    route = route_for_event(ev)
+    target_inbox = PUBLIC_INBOX if (route == "public" and PUBLIC_INBOX) else INBOX
     stamp = time.strftime("%Y-%m-%dT%H-%M-%S")
-    path = os.path.join(INBOX, "%s_%s.md" % (stamp, hashlib.sha256(mid.encode()).hexdigest()[:12]))
+    path = os.path.join(target_inbox, "%s_%s.md" % (stamp, hashlib.sha256(mid.encode()).hexdigest()[:12]))
     lines = [
         "---",
         "from: feishu",
@@ -436,17 +502,43 @@ def write_inbox(ev):
         "",
     ]
     _atomic_write(path, "\n".join(lines), mode=0o600)
+    if route == "public" and PUBLIC_INBOX:
+        _chown_if_public(path)
     _mark_seen(mid)
-    log("inbox <-", mid, "chat", chat)
+    if ACK_REACTION_EMOJI:
+        threading.Thread(target=_add_ack_reaction, args=(mid, ACK_REACTION_EMOJI), daemon=True).start()
+    log("inbox <-", mid, "chat", chat, "route", route)
     return path
+
+
+def _add_ack_reaction(mid, emoji_type=None):
+    """Best-effort emoji reaction on the incoming Feishu message to signal Bobot is working."""
+    emoji = (emoji_type or ACK_REACTION_EMOJI).strip()
+    if not emoji or not MSG_RE.match(mid):
+        return False
+    payload = json.dumps({"reaction_type": {"emoji_type": emoji}}, ensure_ascii=False)
+    try:
+        res = subprocess.run(
+            _lark("im", "reactions", "create", "--message-id", mid,
+                  "--data", payload, "--as", "bot", "--format", "json"),
+            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+        )
+        if res.returncode == 0:
+            log("ack reaction", emoji, "->", mid)
+            return True
+        log("ack reaction failed rc=%s mid=%s" % (res.returncode, mid))
+    except (OSError, subprocess.SubprocessError) as exc:
+        log("ack reaction error:", exc)
+    return False
 
 
 def consume_loop():
     while True:
         proc = None
         try:
+            # Keep stdin open via PIPE: lark-cli >=1.0 treats stdin EOF as a shutdown signal.
             proc = subprocess.Popen(_lark("event", "consume", "im.message.receive_v1", "--as", "bot"),
-                                    stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, bufsize=1)
+                                    stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True, bufsize=1)
             for line in proc.stdout:
                 line = line.strip()
                 if not line.startswith("{"):
@@ -460,8 +552,14 @@ def consume_loop():
         except OSError as exc:
             log("consumer error:", exc)
         finally:
-            if proc and proc.poll() is None:
-                proc.terminate()
+            if proc:
+                if proc.stdin:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    proc.terminate()
         log("consumer ended; restarting in 3s")
         time.sleep(3)
 
@@ -532,8 +630,12 @@ def _send(args):
     return "failed"
 
 
-def deliver(chat, mid, body, key):
-    text = body + (("\n\n" + SIGNATURE) if SIGNATURE else "")
+def deliver(chat, mid, body, key, route="internal"):
+    sig = (PUBLIC_SIGNATURE or SIGNATURE) if route == "public" else (INTERNAL_SIGNATURE or SIGNATURE)
+    if sig and not body.rstrip().endswith(sig):
+        text = body + "\n\n" + sig
+    else:
+        text = body
     idem = key[:40]  # lark-cli idempotency keys are limited to 50 characters
     outcome = _send(_lark("im", "+messages-reply", "--message-id", mid, "--markdown", text,
                           "--as", "bot", "--format", "json", "--idempotency-key", idem))
@@ -599,10 +701,12 @@ def _deadletter(path, front, age):
     log("dead-lettered", os.path.basename(path), "after", age, "s")
 
 
-def process_outbox_once():
+def _process_one_outbox(outbox_dir, archive_dir, quarantine_dir, inbox_dir, route="internal"):
     handled = 0
-    for name in sorted(os.listdir(OUTBOX)):
-        path = os.path.join(OUTBOX, name)
+    if not outbox_dir or not os.path.isdir(outbox_dir):
+        return 0
+    for name in sorted(os.listdir(outbox_dir)):
+        path = os.path.join(outbox_dir, name)
         if not name.endswith(".md") or name.startswith(".") or not os.path.isfile(path):
             continue
         front, body = parse_reply(path)
@@ -611,15 +715,24 @@ def process_outbox_once():
         if not front or not CHAT_RE.match(chat) or not MSG_RE.match(mid) or not body \
                 or len(body) > MAX_REPLY_CHARS:
             log("invalid outbox item quarantined:", name)
-            _move(path, QUARANTINE)
+            _move(path, quarantine_dir)
             continue
         key, ledger = _ledger_path(mid, body)
-        record = _ledger(ledger) or {"chat": chat, "message": mid, "state": "prepared"}
+        record = _ledger(ledger) or {"chat": chat, "message": mid, "state": "prepared", "route": route}
         if record.get("state") == "prepared":
             record = _set_state(ledger, record, "prepared")
-            if not deliver(chat, mid, body, key):
+            if not deliver(chat, mid, body, key, route=route):
                 if age >= DEADLETTER_AFTER_SEC:
-                    _deadletter(path, front, age)
+                    _move(path, quarantine_dir)
+                    if MSG_RE.match(mid):
+                        external_ack(mid)
+                    notice = os.path.join(inbox_dir, time.strftime("%Y-%m-%dT%H-%M-%S") + "_delivery-failed.md")
+                    _atomic_write(notice, "---\nfrom: connector\nsource: local\nsubject: delivery failed\n---\n\n"
+                                  "A reply could not be delivered within %d s and was quarantined as %s.\n"
+                                  % (age, os.path.basename(path)))
+                    if route == "public":
+                        _chown_if_public(notice)
+                    log("dead-lettered", os.path.basename(path), "after", age, "s")
                 continue
             record = _set_state(ledger, record, "delivered")
         if record.get("state") in ("delivered", "ack_pending"):
@@ -629,9 +742,45 @@ def process_outbox_once():
                     continue  # delivered; retry only the acknowledgement next pass
                 log("ack gave up after", age, "s; reply was delivered", mid)
             record = _set_state(ledger, record, "acked")
-        _move(path, ARCHIVE)
+        _move(path, archive_dir)
         handled += 1
         log("delivered + acked", mid)
+    return handled
+
+
+def _process_public_operator_dms():
+    """Deliver queued escalation DMs from the credential-less public chamber to OPERATOR_OPEN_ID."""
+    if not PUBLIC_OPERATOR_DM or not os.path.isdir(PUBLIC_OPERATOR_DM) or not OPEN_ID_RE.match(OPERATOR_OPEN_ID):
+        return 0
+    sent = 0
+    for name in sorted(os.listdir(PUBLIC_OPERATOR_DM)):
+        path = os.path.join(PUBLIC_OPERATOR_DM, name)
+        if not name.endswith(".md") or name.startswith(".") or not os.path.isfile(path):
+            continue
+        try:
+            _front, parsed_body = parse_reply(path)
+            body = (parsed_body if parsed_body is not None else open(path, encoding="utf-8").read()).strip()
+        except OSError:
+            continue
+        if not body:
+            _move(path, PUBLIC_QUARANTINE)
+            continue
+        idem = hashlib.sha256((name + "\n" + body).encode()).hexdigest()[:40]
+        outcome = _send(_lark("im", "+messages-send", "--user-id", OPERATOR_OPEN_ID,
+                              "--markdown=" + body, "--as", "bot", "--format", "json",
+                              "--idempotency-key", idem))
+        if outcome == "ok":
+            _move(path, PUBLIC_ARCHIVE)
+            sent += 1
+            log("public escalation DM delivered:", name)
+    return sent
+
+
+def process_outbox_once():
+    handled = _process_one_outbox(OUTBOX, ARCHIVE, QUARANTINE, INBOX, route="internal")
+    if PUBLIC_CHAMBER:
+        handled += _process_one_outbox(PUBLIC_OUTBOX, PUBLIC_ARCHIVE, PUBLIC_QUARANTINE, PUBLIC_INBOX, route="public")
+        _process_public_operator_dms()
     return handled
 
 

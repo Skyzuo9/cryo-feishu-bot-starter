@@ -345,6 +345,81 @@ class ConnectorTests(unittest.TestCase):
         fallback_text = Path(fallback_path).read_text(encoding="utf-8")
         self.assertIn("scripts/feishu-reply.sh oc_Chat1 om_P2pFallback --stdin", fallback_text)
 
+    def test_dual_chamber_routing_per_route_signatures_and_operator_dm(self):
+        with tempfile.TemporaryDirectory() as td:
+            pub_root = Path(td) / "public_chamber"
+            saved = (
+                connector.PUBLIC_CHAMBER, connector.PUBLIC_INBOX, connector.PUBLIC_OUTBOX,
+                connector.PUBLIC_ARCHIVE, connector.PUBLIC_QUARANTINE, connector.PUBLIC_OPERATOR_DM,
+                connector.INTERNAL_CHAT_IDS, connector.PUBLIC_CHAT_IDS,
+                connector.INTERNAL_SIGNATURE, connector.PUBLIC_SIGNATURE, connector.OPERATOR_OPEN_ID,
+            )
+            try:
+                connector.PUBLIC_CHAMBER = str(pub_root)
+                connector.PUBLIC_INBOX = str(pub_root / "messages" / "inbox")
+                connector.PUBLIC_OUTBOX = str(pub_root / "messages" / "outbox")
+                connector.PUBLIC_ARCHIVE = str(pub_root / "messages" / "outbox" / "archive")
+                connector.PUBLIC_QUARANTINE = str(pub_root / "messages" / "outbox" / "quarantine")
+                connector.PUBLIC_OPERATOR_DM = str(pub_root / "messages" / "operator_dm")
+                connector.INTERNAL_CHAT_IDS = {"oc_InternalGroup1"}
+                connector.PUBLIC_CHAT_IDS = {"oc_PublicGroup1"}
+                connector.INTERNAL_SIGNATURE = "Internal Bot"
+                connector.PUBLIC_SIGNATURE = "Public Bot"
+                connector.OPERATOR_OPEN_ID = "ou_Operator1"
+                connector._ROUTE_CACHE.clear()
+                connector._ensure_dirs()
+
+                self.assertEqual(
+                    connector.route_for_event({"chat_id": "oc_InternalGroup1", "chat_type": "group", "sender_id": "ou_U1"}),
+                    "internal",
+                )
+                self.assertEqual(
+                    connector.route_for_event({"chat_id": "oc_PublicGroup1", "chat_type": "group", "sender_id": "ou_U1"}),
+                    "public",
+                )
+                with mock.patch.object(connector, "_lark_json", return_value=None):
+                    self.assertEqual(
+                        connector.route_for_event({"chat_id": "oc_UnknownExt9", "chat_type": "group", "sender_id": "ou_U2"}),
+                        "public",
+                    )
+
+                dm_file = pub_root / "messages" / "operator_dm" / "ESC-test.md"
+                dm_file.write_text(
+                    "---\nfrom: public-chamber\nseverity: P1\n---\n\nBug report body\n",
+                    encoding="utf-8",
+                )
+                captured = []
+
+                def fake_send(args):
+                    captured.append(args)
+                    return "ok"
+
+                with mock.patch.object(connector, "_send", side_effect=fake_send):
+                    sent = connector._process_public_operator_dms()
+                self.assertEqual(sent, 1)
+                self.assertEqual(len(captured), 1)
+                self.assertIn("--markdown=Bug report body", captured[0])
+                self.assertFalse(dm_file.exists())
+            finally:
+                (
+                    connector.PUBLIC_CHAMBER, connector.PUBLIC_INBOX, connector.PUBLIC_OUTBOX,
+                    connector.PUBLIC_ARCHIVE, connector.PUBLIC_QUARANTINE, connector.PUBLIC_OPERATOR_DM,
+                    connector.INTERNAL_CHAT_IDS, connector.PUBLIC_CHAT_IDS,
+                    connector.INTERNAL_SIGNATURE, connector.PUBLIC_SIGNATURE, connector.OPERATOR_OPEN_ID,
+                ) = saved
+                connector._ROUTE_CACHE.clear()
+
+    def test_ack_reaction_calls_reactions_create(self):
+        with mock.patch.object(
+            connector.subprocess, "run", return_value=mock.Mock(returncode=0, stdout='{"ok":true}', stderr="")
+        ) as m_run:
+            ok = connector._add_ack_reaction("om_MsgAck1", "GoGoGo")
+        self.assertTrue(ok)
+        cmd = m_run.call_args[0][0]
+        self.assertIn("reactions", cmd)
+        self.assertIn("create", cmd)
+        self.assertIn("GoGoGo", " ".join(cmd))
+
 
 if __name__ == "__main__":
     unittest.main()
