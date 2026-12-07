@@ -86,6 +86,49 @@ class WrapperTests(unittest.TestCase):
         self.assertNotIn("ou_Operator1", combined)
         self.assertFalse((self.base / "must-not-exist").exists())
 
+    def test_consult_agy_dry_run_round_cap_and_fake_exec(self):
+        script = ROOT / "scripts/consult-agy.sh"
+        # 1. Dry-run succeeds without calling agy
+        env = dict(os.environ, DRY_RUN="1")
+        r = subprocess.run(
+            [str(script), "--task-id", "t-collab-1", "--mode", "design", "--round", "1", "--stdin"],
+            input="Propose a clean caching strategy\n", text=True, capture_output=True, env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("dry-run: consult-agy task=t-collab-1 mode=design round=1/3", r.stdout)
+
+        # 2. Exceeding max-rounds fails closed with exit code 3
+        r_cap = subprocess.run(
+            [str(script), "--task-id", "t-collab-1", "--mode", "debate", "--round", "4", "--max-rounds", "3", "--stdin"],
+            input="Another round\n", text=True, capture_output=True, env=env,
+        )
+        self.assertEqual(r_cap.returncode, 3)
+        self.assertIn("exceeds max_rounds", r_cap.stderr)
+
+        # 3. Fake agy binary executes in read-only plan mode and appends to work/<task>/COLLAB.md
+        fake_agy = self.base / "fake-agy"
+        fake_agy.write_text("#!/usr/bin/env bash\necho \"APPROVE: args=$*\"\n", encoding="utf-8")
+        fake_agy.chmod(0o755)
+        env2 = dict(os.environ, AGY_BIN=str(fake_agy), DRY_RUN="0")
+        task_id = "test-fake-agy-unit"
+        collab_dir = ROOT / "work" / task_id
+        try:
+            r_exec = subprocess.run(
+                [str(script), "--task-id", task_id, "--mode", "review", "--round", "2", "--stdin"],
+                input="Check this diff\n", text=True, capture_output=True, env=env2,
+            )
+            self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
+            self.assertIn("APPROVE:", r_exec.stdout)
+            self.assertIn("--mode plan", r_exec.stdout)
+            collab_md = (collab_dir / "COLLAB.md").read_text(encoding="utf-8")
+            self.assertIn("Round 2/3 — review", collab_md)
+            self.assertIn("Check this diff", collab_md)
+            self.assertIn("APPROVE:", collab_md)
+        finally:
+            if collab_dir.exists():
+                import shutil
+                shutil.rmtree(collab_dir)
+
 
 if __name__ == "__main__":
     unittest.main()
