@@ -137,7 +137,7 @@ if [ -n "${AGY_HTTP_PROXY:-${LLM_HTTP_PROXY:-}}" ]; then
   export HTTPS_PROXY="${AGY_HTTPS_PROXY:-${LLM_HTTPS_PROXY:-$PROXY_VAL}}"
 fi
 
-CMD=("$AGY" -p --mode "$AGY_EXEC_MODE" --effort "$EFFORT" --print-timeout "$TIMEOUT")
+CMD=("$AGY" --mode "$AGY_EXEC_MODE" --effort "$EFFORT" --print-timeout "$TIMEOUT")
 if [ -n "$MODEL" ]; then
   CMD+=(--model "$MODEL")
 fi
@@ -151,7 +151,7 @@ if [ "${#ADD_DIRS[@]}" -gt 0 ]; then
     fi
   done
 fi
-CMD+=("$FULL_PROMPT")
+CMD+=(-p "$FULL_PROMPT")
 
 mkdir -p "$COLLAB_DIR"
 if [ ! -f "$COLLAB_FILE" ]; then
