@@ -1,6 +1,10 @@
 # Cryo Feishu Bot Starter
 
-Public-safe reference for a Cryochamber agent that receives Feishu events with structured context injection, responds fast to the exact source message, offloads heavy jobs asynchronously, records work, schedules its next wake, and hibernates.
+Connect one Feishu bot to Cryochamber. The connector receives direct messages and group mentions, queues them for an agent, and delivers replies to the source message.
+
+**Choose your audience before connecting.** The default single chamber is for trusted users only. For mixed audiences, set up [separate public, internal and optional project chambers](docs/architecture-dual-chamber.md). Unmatched chats then go to the public worker. Each worker can use its own model, knowledge directory, outbox and signature.
+
+**Upgrading an existing bot?** Drain old queues first. Multi-chamber replies now require a matching source receipt, and automatic tenant routing is opt-in. See [migration steps](docs/architecture-dual-chamber.md#reply-verification-and-migration).
 
 ## Quickstart
 
@@ -14,12 +18,23 @@ cryo --version && cryo-agent --version && lark-cli --version
 ```
 
 ```bash
-git clone https://github.com/Osgood001/cryo-feishu-bot-starter.git my-feishu-agent
+git clone https://github.com/Skyzuo9/cryo-feishu-bot-starter.git my-feishu-agent
 cd my-feishu-agent
+umask 077
 cp .env.example .env
 chmod 600 .env
 # Replace every REPLACE_WITH_* value; quote values containing spaces.
 ```
+
+Before using credentials or network, run the deterministic fake-only smoke and full tests:
+
+```bash
+scripts/smoke-test.sh
+python3 -m unittest discover -s tests -v
+python3 scripts/secret-scan.py
+```
+
+The smoke queues an exact-ID reply, delivers it only to recording fakes, and proves proactive `DRY_RUN=1` does not invoke even the fake CLI.
 
 Configure the app without exposing its secret in argv or stdout:
 
@@ -56,23 +71,14 @@ rm -f auth-qr.png
 Install/start the chamber, then run the connector manually or from a supplied supervisor template:
 
 ```bash
+# Single trusted chamber, terminal 1
 cryo init --agent codex
-set -a; . ./.env; set +a
-python3 connector/feishu_connector.py check
 cryo start --agent codex
-# separate terminal, or systemd/supervisord:
-python3 connector/feishu_connector.py run
+
+# Connector, terminal 2 in the same directory
+set -a; . ./.env; set +a
+python3 connector/feishu_connector.py check && python3 connector/feishu_connector.py run
 ```
-
-Before using credentials or network, run the deterministic fake-only smoke and full tests:
-
-```bash
-scripts/smoke-test.sh
-python3 -m unittest discover -s tests -v
-python3 scripts/secret-scan.py
-```
-
-The smoke queues an exact-ID reply, delivers it only to recording fakes, and proves proactive `DRY_RUN=1` does not invoke even the fake CLI.
 
 ## Architecture
 
@@ -113,7 +119,7 @@ claim & fast first reply → orient → work / offload → record → TODO → h
 
 ## Detailed guides
 
-- [Dual-chamber OS isolation & production architecture](docs/architecture-dual-chamber.md)
+- [Routing, worker isolation and local knowledge search](docs/architecture-dual-chamber.md)
 - [Codex + Antigravity bounded collaboration protocol](docs/codex-agy-collaboration.md)
 - [Setup and service templates](docs/setup-guide.md)
 - [Feishu app, identities, scopes, and routing](docs/feishu-routing.md)
@@ -123,5 +129,6 @@ claim & fast first reply → orient → work / offload → record → TODO → h
 - [SSH migration](docs/ssh-migration.md)
 - [Bounded operations, recovery, upgrade, and rollback](docs/operations.md)
 - [Capability matrix and security checklist](docs/security.md)
+- [Pre-publication redaction checklist](docs/redaction-checklist.md)
 
 License: MIT.

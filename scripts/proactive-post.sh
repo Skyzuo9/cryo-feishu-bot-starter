@@ -10,6 +10,7 @@
 # Env: LARK_CLI (default lark-cli), LARK_CLI_PROFILE, LARK_CLI_IDENTITY (default bot),
 #      BOT_SIGNATURE (optional), DRY_RUN=1 prints the command shape instead of sending.
 set -euo pipefail
+umask 077
 
 MODE="${1:-}"
 TARGET="${2:-}"
@@ -57,7 +58,7 @@ fi
 cmd+=(im +messages-send --as "${LARK_CLI_IDENTITY:-bot}" "$flag" "$TARGET" --markdown "$TEXT" --format json)
 
 if [ "${DRY_RUN:-0}" = "1" ]; then
-  echo "dry-run: ${cmd[0]} ... im +messages-send $flag <target> --markdown <${#TEXT} chars>"
+  echo "dry-run: lark-cli ... im +messages-send $flag <target> --markdown <${#TEXT} chars>"
   exit 0
 fi
 exec "${cmd[@]}"

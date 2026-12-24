@@ -15,7 +15,8 @@ SPEC = importlib.util.spec_from_file_location(
     "feishu_connector", ROOT / "connector" / "feishu_connector.py"
 )
 connector = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(connector)
+with mock.patch.dict(os.environ, {}, clear=True):
+    SPEC.loader.exec_module(connector)
 
 
 class ConnectorTests(unittest.TestCase):
@@ -126,7 +127,7 @@ class ConnectorTests(unittest.TestCase):
         ) as ack:
             self.assertEqual(connector.process_outbox_once(), 1)
         deliver.assert_not_called()
-        ack.assert_called_once_with("om_Message1")
+        ack.assert_called_once_with("om_Message1", "internal")
         self.assertTrue((Path(connector.ARCHIVE) / "reply.md").exists())
 
     def test_invalid_and_expired_items_quarantine_with_local_notice(self):
@@ -147,7 +148,7 @@ class ConnectorTests(unittest.TestCase):
             connector, "external_ack", return_value=True
         ) as ack:
             self.assertEqual(connector.process_outbox_once(), 0)
-        ack.assert_called_once_with("om_Message1")
+        ack.assert_called_once_with("om_Message1", "internal")
         self.assertTrue((Path(connector.QUARANTINE) / expired.name).exists())
         notices = list(Path(connector.INBOX).glob("*_delivery-failed.md"))
         self.assertEqual(len(notices), 1)
@@ -177,10 +178,10 @@ class ConnectorTests(unittest.TestCase):
     def test_log_redacts_ids_and_secret_values(self):
         stream = io.StringIO()
         with contextlib.redirect_stderr(stream):
-            connector.log("oc_SecretChat123", "om_SecretMessage123", "token=abcdefghijk")
+            connector.log("oc_SecretChat123", "om_PrivateMsg123", "token=" + "abcdefghijk")
         value = stream.getvalue()
         self.assertNotIn("SecretChat123", value)
-        self.assertNotIn("SecretMessage123", value)
+        self.assertNotIn("PrivateMsg123", value)
         self.assertNotIn("abcdefghijk", value)
         self.assertIn("<redacted>", value)
 
@@ -366,7 +367,6 @@ class ConnectorTests(unittest.TestCase):
                 connector.INTERNAL_SIGNATURE = "Internal Bot"
                 connector.PUBLIC_SIGNATURE = "Public Bot"
                 connector.OPERATOR_OPEN_ID = "ou_Operator1"
-                connector._ROUTE_CACHE.clear()
                 connector._ensure_dirs()
 
                 self.assertEqual(
@@ -407,7 +407,6 @@ class ConnectorTests(unittest.TestCase):
                     connector.INTERNAL_CHAT_IDS, connector.PUBLIC_CHAT_IDS,
                     connector.INTERNAL_SIGNATURE, connector.PUBLIC_SIGNATURE, connector.OPERATOR_OPEN_ID,
                 ) = saved
-                connector._ROUTE_CACHE.clear()
 
     def test_ack_reaction_calls_reactions_create(self):
         with mock.patch.object(

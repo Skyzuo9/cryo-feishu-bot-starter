@@ -15,6 +15,7 @@
 # Env: AGY_BIN, AGY_EFFORT (default medium), AGY_MODE (default plan),
 #      AGY_MODEL, AGY_TIMEOUT (default 180s), LLM_HTTP_PROXY, DRY_RUN=1.
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -f "$ROOT/.env" ]; then
@@ -69,8 +70,8 @@ if [ -z "$TASK_ID" ] || [ -z "$PROMPT" ]; then
   exit 2
 fi
 
-if ! [[ "$TASK_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "error: --task-id must match [A-Za-z0-9._-]+" >&2
+if ! [[ "$TASK_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "error: --task-id must start with a letter or number and contain only letters, digits, dots, underscores or hyphens" >&2
   exit 2
 fi
 

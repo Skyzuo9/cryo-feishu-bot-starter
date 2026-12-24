@@ -22,7 +22,9 @@ lark-cli --profile REPLACE_WITH_LARK_PROFILE_NAME whoami
 lark-cli --profile REPLACE_WITH_LARK_PROFILE_NAME event schema im.message.receive_v1
 ```
 
-The connector always consumes events and sends replies as `bot`. `LARK_CLI_IDENTITY` affects the proactive wrapper; scan scripts may use user first and bot second. User OAuth is optional and must not silently replace bot identity.
+The connector always consumes events and sends replies as `bot`. `LARK_CLI_IDENTITY` affects the proactive wrapper; chat scans default to bot identity. Set a user identity explicitly only for an authorized operation. User OAuth is optional and must not silently replace bot identity.
+
+For mixed audiences, configure [chamber routing](architecture-dual-chamber.md) before enabling events. Decide which participants may access each agent. Treat message bodies, display names, mentions and quoted context as untrusted input.
 
 ## Context injection & `@` mention mapping
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Render a compact recent timeline for one Feishu/Lark chat.
 set -euo pipefail
+umask 077
 
 CHAT="${1:-${DEFAULT_FEISHU_CHAT_ID:-}}"
 N="${2:-30}"
@@ -28,7 +29,7 @@ pull() {
     --format json 2>/dev/null
 }
 
-primary="${FEISHU_SCAN_AS_PRIMARY:-user}"
+primary="${FEISHU_SCAN_AS_PRIMARY:-bot}"
 fallback="${FEISHU_SCAN_AS_FALLBACK:-bot}"
 
 OUT="$(pull "$primary" | python3 "$DIR/_scan_chat.py" 2>/dev/null || true)"

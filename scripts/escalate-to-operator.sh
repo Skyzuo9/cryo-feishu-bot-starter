@@ -7,6 +7,7 @@
 #   scripts/escalate-to-operator.sh "<P0|P1|P2>" "<short title>" "<details>"
 #   printf '%s\n' "$details" | scripts/escalate-to-operator.sh "P1" "Bug report"
 set -euo pipefail
+umask 077
 
 SEV="${1:-P2}"
 TITLE="${2:-Participant escalation}"

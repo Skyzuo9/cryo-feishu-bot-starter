@@ -1,0 +1,24 @@
+[Unit]
+Description=Cryochamber project worker
+After=network-online.target
+
+[Service]
+Type=simple
+User=REPLACE_WITH_PROJECT_CHAMBER_USER
+Group=REPLACE_WITH_PROJECT_CHAMBER_USER
+WorkingDirectory=REPLACE_WITH_PROJECT_CHAMBER_PATH
+Environment="HOME=REPLACE_WITH_PROJECT_USER_HOME"
+Environment="CRYO_ROUTE=project"
+Environment="FEISHU_OUTBOX_DIR=REPLACE_WITH_PROJECT_CHAMBER_PATH/messages/outbox"
+ExecStart=/usr/local/bin/cryo daemon
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=REPLACE_WITH_PROJECT_CHAMBER_PATH REPLACE_WITH_PROJECT_USER_HOME/.codex
+InaccessiblePaths=REPLACE_WITH_ABSOLUTE_CHAMBER_PATH REPLACE_WITH_ABSOLUTE_STATE_PATH REPLACE_WITH_PUBLIC_CHAMBER_PATH -/root -/mnt/c -/mnt/d
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

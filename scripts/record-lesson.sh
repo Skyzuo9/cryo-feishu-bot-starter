@@ -10,6 +10,7 @@
 #
 # Env: LESSONS_FILE_OVERRIDE, OPERATOR_OPEN_ID, DRY_RUN=1.
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -f "$ROOT/.env" ]; then

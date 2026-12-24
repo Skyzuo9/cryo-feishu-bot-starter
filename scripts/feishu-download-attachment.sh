@@ -9,6 +9,7 @@
 #
 # Env: LARK_CLI, LARK_CLI_PROFILE, DRY_RUN=1.
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -f "$ROOT/.env" ]; then
@@ -39,7 +40,7 @@ if ! [[ "$MSG_ID" =~ ^om_[A-Za-z0-9]+$ ]]; then
   echo "error: --message-id must match om_..." >&2
   exit 2
 fi
-if [ -z "$FILE_KEY" ]; then
+if ! [[ "$FILE_KEY" =~ ^(file|img)_[A-Za-z0-9_-]+$ ]]; then
   echo "error: --file-key is required (e.g. file_... or img_...)" >&2
   exit 2
 fi
@@ -55,7 +56,7 @@ if [ -z "$OUT_PATH" ]; then
 fi
 
 if [ "${DRY_RUN:-0}" = "1" ]; then
-  echo "dry-run: feishu-download-attachment msg=${MSG_ID:0:8}... type=${RES_TYPE} output=${OUT_PATH} proxy=bypassed"
+  echo "dry-run: feishu-download-attachment type=${RES_TYPE} proxy=bypassed"
   exit 0
 fi
 
@@ -76,14 +77,15 @@ DL_JSON="$("${LARK_CMD[@]}" im +messages-resources-download \
   --output "$OUT_PATH" \
   --format json)"
 
-python3 - "$OUT_PATH" "$COMPARE_PATH" "$DL_JSON" <<'PY'
+python3 - "$OUT_PATH" "$COMPARE_PATH" 3<<<"$DL_JSON" <<'PY'
 import hashlib, json, os, sys
 
-out_path, compare_path, dl_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+out_path, compare_path = sys.argv[1:]
 try:
-    dl_meta = json.loads(dl_raw)
+    with os.fdopen(3) as result:
+        dl_meta = json.load(result)
 except ValueError:
-    dl_meta = {"raw": dl_raw[:300]}
+    dl_meta = {}
 
 # lark-cli may infer extension when output has none; check exact path or returned saved path.
 actual = out_path
@@ -95,7 +97,7 @@ if isinstance(dl_meta, dict):
             break
 
 if not os.path.isfile(actual):
-    print(json.dumps({"ok": False, "error": "Downloaded file not found", "expected": out_path, "lark_response": dl_meta}, ensure_ascii=False, indent=2))
+    print(json.dumps({"ok": False, "error": "Downloaded file not found"}, ensure_ascii=False, indent=2))
     sys.exit(1)
 
 def sha256_file(p):

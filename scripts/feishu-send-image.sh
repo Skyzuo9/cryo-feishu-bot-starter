@@ -8,6 +8,7 @@
 #
 # Env: LARK_CLI, LARK_CLI_PROFILE, LARK_CLI_NO_PROXY=1, DRY_RUN=1.
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -f "$ROOT/.env" ]; then
@@ -55,12 +56,12 @@ case "$MODE" in
 esac
 
 if [ -z "$IMG_PATH" ] || [ ! -f "$IMG_PATH" ]; then
-  echo "error: image file not found: ${IMG_PATH:-<empty>}" >&2
+  echo "error: image file not found" >&2
   exit 2
 fi
 
 if [ "${DRY_RUN:-0}" = "1" ]; then
-  echo "dry-run: feishu-send-image mode=${MODE} file=$(basename "$IMG_PATH") caption_chars=${#CAPTION}"
+  echo "dry-run: feishu-send-image mode=${MODE} caption_chars=${#CAPTION}"
   exit 0
 fi
 

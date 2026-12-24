@@ -17,7 +17,10 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=REPLACE_WITH_ABSOLUTE_CHAMBER_PATH
+ReadWritePaths=REPLACE_WITH_ABSOLUTE_CHAMBER_PATH REPLACE_WITH_ABSOLUTE_STATE_PATH
+# For multi-chamber use, pre-create queues and enable each applicable line.
+# ReadWritePaths=REPLACE_WITH_PUBLIC_CHAMBER_PATH/messages
+# ReadWritePaths=REPLACE_WITH_PROJECT_CHAMBER_PATH/messages
 
 [Install]
 WantedBy=default.target

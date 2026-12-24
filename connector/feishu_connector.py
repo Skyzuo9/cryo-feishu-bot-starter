@@ -25,7 +25,9 @@ import json
 import os
 import pwd
 import re
+import stat
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -36,7 +38,7 @@ INBOX = os.path.join(CHAMBER, "messages", "inbox")
 OUTBOX = os.path.join(CHAMBER, "messages", "outbox")
 ARCHIVE = os.path.join(OUTBOX, "archive")
 QUARANTINE = os.path.join(OUTBOX, "quarantine")
-PUBLIC_CHAMBER = os.path.abspath(ENV.get("PUBLIC_CHAMBER_DIR")) if ENV.get("PUBLIC_CHAMBER_DIR") else ""
+PUBLIC_CHAMBER = ENV.get("PUBLIC_CHAMBER_DIR", "").strip()
 PUBLIC_INBOX = os.path.join(PUBLIC_CHAMBER, "messages", "inbox") if PUBLIC_CHAMBER else ""
 PUBLIC_OUTBOX = os.path.join(PUBLIC_CHAMBER, "messages", "outbox") if PUBLIC_CHAMBER else ""
 PUBLIC_ARCHIVE = os.path.join(PUBLIC_OUTBOX, "archive") if PUBLIC_CHAMBER else ""
@@ -45,6 +47,11 @@ PUBLIC_OPERATOR_DM = os.path.join(PUBLIC_CHAMBER, "messages", "operator_dm") if 
 PUBLIC_CHAMBER_USER = ENV.get("PUBLIC_CHAMBER_USER", "").strip()
 INTERNAL_CHAT_IDS = {c.strip() for c in ENV.get("INTERNAL_CHAT_IDS", "").split(",") if c.strip()}
 PUBLIC_CHAT_IDS = {c.strip() for c in ENV.get("PUBLIC_CHAT_IDS", "").split(",") if c.strip()}
+PROJECT_CHAMBER = ENV.get("PROJECT_CHAMBER_DIR", "").strip()
+PROJECT_CHAMBER_USER = ENV.get("PROJECT_CHAMBER_USER", "").strip()
+PROJECT_CHAT_IDS = {c.strip() for c in ENV.get("PROJECT_CHAT_IDS", "").split(",") if c.strip()}
+PROJECT_SIGNATURE = ENV.get("PROJECT_BOT_SIGNATURE", "")
+TRUST_TENANT = ENV.get("FEISHU_TRUST_TENANT", "0") == "1"
 OPERATOR_OPEN_ID = ENV.get("OPERATOR_OPEN_ID", "").strip()
 STATE = os.path.abspath(ENV.get("CONNECTOR_STATE_DIR", os.path.join(CHAMBER, ".connector")))
 LEDGER = os.path.join(STATE, "ledger")
@@ -65,7 +72,8 @@ ACK_REACTION_EMOJI = ENV.get("FEISHU_ACK_REACTION_EMOJI", "").strip()
 CONTEXT_ITEM_CHARS = 300
 QUOTED_MAX_CHARS = 500
 SOURCE = "feishu"
-_ROUTE_CACHE = {}
+_handoff_lock = threading.Lock()
+
 
 CHAT_RE = re.compile(r"^oc_[A-Za-z0-9]+$")
 MSG_RE = re.compile(r"^om_[A-Za-z0-9]+$")
@@ -80,8 +88,8 @@ _SECRET_RE = re.compile(r"(?i)(bearer\s+|token[\"'=: ]+|secret[\"'=: ]+)[A-Za-z0
 
 
 def redact(text):
-    """Logs keep the ID kind and 4 chars, never full IDs or token-looking values."""
-    text = _ID_RE.sub(lambda m: m.group(0)[: len(m.group(1)) + 5] + "…", str(text))
+    """Suppress identifiers and common token values."""
+    text = _ID_RE.sub(lambda m: m.group(1) + "_<redacted>", str(text))
     return _SECRET_RE.sub(lambda m: m.group(1) + "<redacted>", text)
 
 
@@ -104,7 +112,7 @@ def _lark_json(*args, timeout=20):
         res = subprocess.run(_lark(*args), capture_output=True, text=True,
                              timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
-        log("lark-cli context fetch failed:", exc)
+        log("lark-cli context fetch failed:", type(exc).__name__)
         return None
     if res.returncode != 0:
         return None
@@ -115,14 +123,21 @@ def _lark_json(*args, timeout=20):
     return data if isinstance(data, dict) else None
 
 
-def _atomic_write(path, data, mode=0o600):
-    tmp = path + ".tmp-%d" % os.getpid()
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+def _atomic_write(path, data, mode=0o600, owner=""):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fchmod(fd, mode)
+            if owner:
+                pw = pwd.getpwnam(owner)
+                os.fchown(fd, pw.pw_uid, pw.pw_gid)
+            os.fsync(fd)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     # Persist the rename as well as the file contents before recording later state.
     directory = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
     try:
@@ -131,60 +146,93 @@ def _atomic_write(path, data, mode=0o600):
         os.close(directory)
 
 
-def _ensure_dirs():
-    for d in (INBOX, OUTBOX, ARCHIVE, QUARANTINE):
-        os.makedirs(d, exist_ok=True)
+def _chambers():
+    roots = {"internal": CHAMBER}
     if PUBLIC_CHAMBER:
-        for d in (PUBLIC_INBOX, PUBLIC_OUTBOX, PUBLIC_ARCHIVE, PUBLIC_QUARANTINE, PUBLIC_OPERATOR_DM):
-            os.makedirs(d, exist_ok=True)
+        roots["public"] = PUBLIC_CHAMBER
+    if PROJECT_CHAMBER:
+        roots["project"] = PROJECT_CHAMBER
+    return roots
+
+
+def _owner(route):
+    return {"public": PUBLIC_CHAMBER_USER, "project": PROJECT_CHAMBER_USER}.get(route, "")
+
+
+def validate_routes():
+    """Reject ambiguous routes before touching the filesystem or starting a CLI."""
+    if (PUBLIC_CHAT_IDS or INTERNAL_CHAT_IDS or PROJECT_CHAMBER or PUBLIC_CHAMBER_USER) and not PUBLIC_CHAMBER:
+        raise ValueError("multi-chamber routing requires PUBLIC_CHAMBER_DIR")
+    if bool(PROJECT_CHAMBER) != bool(PROJECT_CHAT_IDS) or (PROJECT_CHAMBER_USER and not PROJECT_CHAMBER):
+        raise ValueError("configure PROJECT_CHAMBER_DIR and PROJECT_CHAT_IDS together")
+    if PUBLIC_CHAT_IDS & INTERNAL_CHAT_IDS or PROJECT_CHAT_IDS & (PUBLIC_CHAT_IDS | INTERNAL_CHAT_IDS):
+        raise ValueError("chat allowlists must be disjoint")
+    if any(not CHAT_RE.fullmatch(c) for c in INTERNAL_CHAT_IDS | PROJECT_CHAT_IDS | PUBLIC_CHAT_IDS):
+        raise ValueError("invalid chat allowlist entry")
+    for key in ("CHAMBER_DIR", "CONNECTOR_STATE_DIR"):
+        if key in ENV and not os.path.isabs(ENV[key]):
+            raise ValueError("use absolute chamber and state paths")
+    roots = []
+    for root in _chambers().values():
+        if not os.path.isabs(root):
+            raise ValueError("use absolute chamber paths")
+        root = os.path.realpath(root)
+        if any(os.path.commonpath([root, other]) in (root, other) for other in roots):
+            raise ValueError("chamber directories must be separate")
+        roots.append(root)
+    for root in roots:
+        for subdir in ("", "inbox", "outbox", "outbox/archive", "outbox/quarantine", "operator_dm"):
+            queue = os.path.normpath(os.path.join(root, "messages", subdir))
+            if os.path.realpath(queue) != queue:
+                raise ValueError("queue directories must not be symlinks")
+    for root in roots[1:]:
+        if os.path.commonpath([os.path.realpath(STATE), root]) in (root, os.path.realpath(STATE)):
+            raise ValueError("keep connector state outside worker chambers")
+    for user in (PUBLIC_CHAMBER_USER, PROJECT_CHAMBER_USER):
+        if user:
+            try:
+                pwd.getpwnam(user)
+            except KeyError:
+                raise ValueError("unknown chamber account") from None
+
+
+def _ensure_dirs():
+    for root in _chambers().values():
+        for subdir in ("inbox", "outbox", "outbox/archive", "outbox/quarantine"):
+            os.makedirs(os.path.join(root, "messages", subdir), mode=0o700, exist_ok=True)
+    if PUBLIC_CHAMBER:
+        os.makedirs(PUBLIC_OPERATOR_DM, mode=0o700, exist_ok=True)
     for d in (STATE, LEDGER, SEEN):
         os.makedirs(d, mode=0o700, exist_ok=True)
 
 
-def _chown_if_public(path):
-    if not PUBLIC_CHAMBER_USER:
-        return
-    try:
-        pw = pwd.getpwnam(PUBLIC_CHAMBER_USER)
-        os.chown(path, pw.pw_uid, pw.pw_gid)
-    except (KeyError, PermissionError, OSError):
-        pass
-
-
 def route_for_event(ev):
-    """Fail-closed routing between 'internal' (trusted workspace) and 'public' (isolated chamber)."""
+    """Only a dedicated chat allowlist can select the project chamber."""
     if not PUBLIC_CHAMBER:
         return "internal"
     chat = ev.get("chat_id") or ""
-    chat_type = ev.get("chat_type") or ""
     sender = ev.get("sender_id") or ""
-
     if chat in PUBLIC_CHAT_IDS:
         return "public"
+    if PROJECT_CHAMBER and chat in PROJECT_CHAT_IDS:
+        return "project"
     if chat in INTERNAL_CHAT_IDS:
         return "internal"
-
-    cache_key = f"{chat_type}:{chat}:{sender}" if chat_type == "p2p" else f"group:{chat}"
-    if cache_key in _ROUTE_CACHE:
-        return _ROUTE_CACHE[cache_key]
-
-    route = "public"  # fail-closed default for any unverified/external chat
-    if chat_type == "p2p":
+    if ev.get("chat_type") == "p2p":
         if OPERATOR_OPEN_ID and sender == OPERATOR_OPEN_ID:
-            route = "internal"
-        elif OPEN_ID_RE.match(sender):
+            return "internal"
+        if TRUST_TENANT and OPEN_ID_RE.fullmatch(sender):
             info = _lark_json("api", "GET", f"/open-apis/contact/v3/users/{sender}", "--as", "bot", timeout=10)
-            user = ((info or {}).get("data") or {}).get("user") if isinstance(info, dict) else None
+            data = (info or {}).get("data")
+            user = data.get("user") if isinstance(data, dict) else None
             if isinstance(user, dict) and user.get("open_id") == sender:
-                route = "internal"
-    elif CHAT_RE.match(chat):
+                return "internal"
+    elif TRUST_TENANT and CHAT_RE.fullmatch(chat):
         info = _lark_json("api", "GET", f"/open-apis/im/v1/chats/{chat}", "--as", "bot", timeout=10)
-        data = (info or {}).get("data") if isinstance(info, dict) else None
+        data = (info or {}).get("data")
         if isinstance(data, dict) and data.get("external") is False:
-            route = "internal"
-
-    _ROUTE_CACHE[cache_key] = route
-    return route
+            return "internal"
+    return "public"
 
 
 # ---------------------------------------------------------------- inbound
@@ -207,9 +255,18 @@ def _claim(message_id):
             return False
 
 
-def _mark_seen(message_id):
-    key = hashlib.sha256(message_id.encode()).hexdigest()
-    _atomic_write(os.path.join(SEEN, key), "seen\n", mode=0o600)
+def _receipt(mid, chat, route):
+    # The connector owns SEEN. Workers cannot grant themselves a reply target.
+    return hashlib.sha256(json.dumps([mid, chat, route]).encode()).hexdigest()
+
+
+def _source_matches(mid, chat, route):
+    path = os.path.join(SEEN, hashlib.sha256(mid.encode()).hexdigest())
+    try:
+        with open(path, encoding="ascii") as fh:
+            return fh.read().strip() == _receipt(mid, chat, route)
+    except (OSError, UnicodeError):
+        return False
 
 
 def _flatten_post(data):
@@ -282,7 +339,7 @@ def _extract_mentions(ev):
         if not OPEN_ID_RE.match(open_id) or open_id == BOT_OPEN_ID or open_id in seen:
             continue
         seen.add(open_id)
-        name = str(item.get("name") or "").strip() or open_id
+        name = _compact_excerpt(item.get("name"), 120) or open_id
         out.append((name, open_id))
     return out
 
@@ -293,7 +350,7 @@ def _resolve_mentions_in_text(text, mentions):
         if not isinstance(item, dict):
             continue
         key = str(item.get("key") or "").strip()
-        name = str(item.get("name") or "").strip()
+        name = _compact_excerpt(item.get("name"), 120)
         if key and name and key in text:
             text = text.replace(key, "@" + name)
     return text
@@ -311,7 +368,7 @@ def _sender_label(msg):
         return "bot"
     if str(sender.get("sender_type") or msg.get("sender_type") or "").strip() == "app":
         return "bot"
-    name = str(msg.get("sender_name") or sender.get("name") or "").strip()
+    name = _compact_excerpt(msg.get("sender_name") or sender.get("name"), 120)
     if name:
         return name
     return "user"
@@ -439,7 +496,7 @@ def should_handle(ev, text):
 
 def write_inbox(ev):
     mid, chat = ev.get("message_id") or "", ev.get("chat_id") or ""
-    if not (MSG_RE.match(mid) and CHAT_RE.match(chat)):
+    if not isinstance(mid, str) or not isinstance(chat, str) or not (MSG_RE.fullmatch(mid) and CHAT_RE.fullmatch(chat)):
         return None
     if ev.get("sender_type", "user") != "user":  # never react to bots, including ourselves
         return None
@@ -449,16 +506,16 @@ def write_inbox(ev):
     text = _resolve_mentions_in_text(_text_of(ev.get("content")).strip(), raw_mentions)
     if not text or not should_handle(ev, text) or not _claim(mid):
         return None
-    sender_name = str(ev.get("sender_name") or "").strip()
+    sender_name = _compact_excerpt(ev.get("sender_name"), 120)
     reply_to = str(ev.get("reply_to") or ev.get("parent_id") or "").strip()
     thread_id = str(ev.get("thread_id") or "").strip()
     mention_pairs = _extract_mentions(ev)
     convo_kind, convo_msgs, quoted = _conversation_context(ev, chat, mid)
     route = route_for_event(ev)
-    target_inbox = PUBLIC_INBOX if (route == "public" and PUBLIC_INBOX) else INBOX
+    target_inbox = os.path.join(_chambers()[route], "messages", "inbox")
     stamp = time.strftime("%Y-%m-%dT%H-%M-%S")
     path = os.path.join(target_inbox, "%s_%s.md" % (stamp, hashlib.sha256(mid.encode()).hexdigest()[:12]))
-    lines = [
+    header = [
         "---",
         "from: feishu",
         "source: feishu",
@@ -470,12 +527,9 @@ def write_inbox(ev):
         "feishu_mentions: " + "; ".join("%s=%s" % (name, oid) for name, oid in mention_pairs),
         "feishu_reply_to: " + reply_to,
         "feishu_thread_id: " + thread_id,
-        "---",
-        "",
-        text,
-        "",
-        "---",
     ]
+    lines = [" ".join(line.splitlines()) for line in header]
+    lines.extend(["---", "", text, "", "---"])
     if sender_name:
         lines.append("System note: sender display name: " + sender_name)
     if convo_msgs:
@@ -501,10 +555,11 @@ def write_inbox(ev):
         "Do not reuse IDs from another message, and do not use cryo-agent send for Feishu replies.",
         "",
     ]
-    _atomic_write(path, "\n".join(lines), mode=0o600)
-    if route == "public" and PUBLIC_INBOX:
-        _chown_if_public(path)
-    _mark_seen(mid)
+    seen = os.path.join(SEEN, hashlib.sha256(mid.encode()).hexdigest())
+    # Serialize publication with the outbox reader so a fast reply sees the receipt.
+    with _handoff_lock:
+        _atomic_write(path, "\n".join(lines), owner=_owner(route))
+        _atomic_write(seen, _receipt(mid, chat, route))
     if ACK_REACTION_EMOJI:
         threading.Thread(target=_add_ack_reaction, args=(mid, ACK_REACTION_EMOJI), daemon=True).start()
     log("inbox <-", mid, "chat", chat, "route", route)
@@ -512,7 +567,7 @@ def write_inbox(ev):
 
 
 def _add_ack_reaction(mid, emoji_type=None):
-    """Best-effort emoji reaction on the incoming Feishu message to signal the bot is working."""
+    """Best-effort emoji reaction on the incoming Feishu message to signal work has started."""
     emoji = (emoji_type or ACK_REACTION_EMOJI).strip()
     if not emoji or not MSG_RE.match(mid):
         return False
@@ -524,11 +579,11 @@ def _add_ack_reaction(mid, emoji_type=None):
             capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
         )
         if res.returncode == 0:
-            log("ack reaction", emoji, "->", mid)
+            log("ack reaction", mid)
             return True
         log("ack reaction failed rc=%s mid=%s" % (res.returncode, mid))
     except (OSError, subprocess.SubprocessError) as exc:
-        log("ack reaction error:", exc)
+        log("ack reaction error:", type(exc).__name__)
     return False
 
 
@@ -538,7 +593,7 @@ def consume_loop():
         try:
             # Keep stdin open via PIPE: lark-cli >=1.0 treats stdin EOF as a shutdown signal.
             proc = subprocess.Popen(_lark("event", "consume", "im.message.receive_v1", "--as", "bot"),
-                                    stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True, bufsize=1)
+                                    stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True, bufsize=1)
             for line in proc.stdout:
                 line = line.strip()
                 if not line.startswith("{"):
@@ -547,10 +602,13 @@ def consume_loop():
                     ev = json.loads(line)
                 except ValueError:
                     continue
-                if ev.get("type", "im.message.receive_v1") == "im.message.receive_v1":
-                    write_inbox(ev)
+                if isinstance(ev, dict) and ev.get("type", "im.message.receive_v1") == "im.message.receive_v1":
+                    try:
+                        write_inbox(ev)
+                    except (ValueError, TypeError, AttributeError, KeyError):
+                        log("malformed event or metadata")
         except OSError as exc:
-            log("consumer error:", exc)
+            log("consumer error:", type(exc).__name__)
         finally:
             if proc:
                 if proc.stdin:
@@ -565,11 +623,22 @@ def consume_loop():
 
 
 # ---------------------------------------------------------------- outbound
-def parse_reply(path):
-    with open(path, encoding="utf-8") as fh:
-        raw = fh.read()
-    if not raw.startswith("---\n") or "\n---\n" not in raw[4:]:
+def parse_reply(path, *, allow_plain=False):
+    # Never forward a symlink target or let one malformed item stop the loop.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as fh:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None, None
+            limit = MAX_REPLY_CHARS + 4096
+            raw = fh.read(limit + 1)
+            if len(raw) > limit:
+                return None, None
+    except (OSError, UnicodeError):
         return None, None
+    if not raw.startswith("---\n") or "\n---\n" not in raw[4:]:
+        return (None, raw) if allow_plain else (None, None)
     head, body = raw[4:].split("\n---\n", 1)
     front = {}
     for line in head.splitlines():
@@ -607,7 +676,7 @@ def _send(args):
     try:
         res = subprocess.run(args, capture_output=True, text=True, timeout=40, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
-        log("send error:", exc)
+        log("send error:", type(exc).__name__)
         return "unknown"
     envelopes = []
     for raw in (res.stdout, res.stderr):
@@ -626,12 +695,12 @@ def _send(args):
     error = data.get("error") if isinstance(data.get("error"), dict) else {}
     if not data["ok"] and error.get("code") in INVALID_SOURCE_CODES:
         return "invalid_source"
-    log("send failed rc=%s code=%s" % (res.returncode, error.get("code")))
+    log("send failed rc=%s" % res.returncode)
     return "failed"
 
 
 def deliver(chat, mid, body, key, route="internal"):
-    sig = (PUBLIC_SIGNATURE or SIGNATURE) if route == "public" else (INTERNAL_SIGNATURE or SIGNATURE)
+    sig = {"internal": INTERNAL_SIGNATURE, "public": PUBLIC_SIGNATURE, "project": PROJECT_SIGNATURE}[route] or SIGNATURE
     if sig and not body.rstrip().endswith(sig):
         text = body + "\n\n" + sig
     else:
@@ -664,14 +733,14 @@ def ack_supported():
     return _ACK_SUPPORTED
 
 
-def external_ack(mid):
+def external_ack(mid, route="internal"):
     if not ack_supported():
         return True  # nothing to acknowledge on this Cryochamber build
     try:
         res = subprocess.run([CRYO_AGENT, "external-ack", "--source", SOURCE, "--message-id", mid],
-                             cwd=CHAMBER, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+                             cwd=_chambers()[route], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
-        log("external-ack error:", exc)
+        log("external-ack error:", type(exc).__name__)
         return False
     out = (res.stdout + res.stderr).strip()
     summary = re.search(r"matched=(\d+),\s*already=(\d+),\s*unknown=(\d+)", out)
@@ -688,35 +757,29 @@ def _move(path, directory):
     os.replace(path, os.path.join(directory, os.path.basename(path)))
 
 
-def _deadletter(path, front, age):
-    _move(path, QUARANTINE)
-    mid = front.get("feishu_message_id", "")
-    if MSG_RE.match(mid):
-        external_ack(mid)
-    notice = os.path.join(INBOX, time.strftime("%Y-%m-%dT%H-%M-%S") + "_delivery-failed.md")
-    _atomic_write(notice, "---\nfrom: connector\nsource: local\nsubject: delivery failed\n---\n\n"
-                  "A reply could not be delivered within %d s and was quarantined as %s. "
-                  "Do not resend blindly; check the source message, then reply again with its exact IDs.\n"
-                  % (age, os.path.basename(path)))
-    log("dead-lettered", os.path.basename(path), "after", age, "s")
-
-
 def _process_one_outbox(outbox_dir, archive_dir, quarantine_dir, inbox_dir, route="internal"):
     handled = 0
     if not outbox_dir or not os.path.isdir(outbox_dir):
         return 0
     for name in sorted(os.listdir(outbox_dir)):
         path = os.path.join(outbox_dir, name)
-        if not name.endswith(".md") or name.startswith(".") or not os.path.isfile(path):
+        if not name.endswith(".md") or name.startswith(".") or not (os.path.islink(path) or os.path.isfile(path)):
             continue
         front, body = parse_reply(path)
-        age = int(time.time() - os.path.getmtime(path))
+        age = int(time.time() - os.lstat(path).st_mtime)
         chat, mid = (front or {}).get("feishu_chat_id", ""), (front or {}).get("feishu_message_id", "")
         if not front or not CHAT_RE.match(chat) or not MSG_RE.match(mid) or not body \
                 or len(body) > MAX_REPLY_CHARS:
-            log("invalid outbox item quarantined:", name)
+            log("invalid outbox item quarantined", route)
             _move(path, quarantine_dir)
             continue
+        if PUBLIC_CHAMBER:
+            with _handoff_lock:
+                verified = _source_matches(mid, chat, route)
+            if not verified:
+                log("unverified reply quarantined", route)
+                _move(path, quarantine_dir)
+                continue
         key, ledger = _ledger_path(mid, body)
         record = _ledger(ledger) or {"chat": chat, "message": mid, "state": "prepared", "route": route}
         if record.get("state") == "prepared":
@@ -725,26 +788,26 @@ def _process_one_outbox(outbox_dir, archive_dir, quarantine_dir, inbox_dir, rout
                 if age >= DEADLETTER_AFTER_SEC:
                     _move(path, quarantine_dir)
                     if MSG_RE.match(mid):
-                        external_ack(mid)
+                        external_ack(mid, route)
                     notice = os.path.join(inbox_dir, time.strftime("%Y-%m-%dT%H-%M-%S") + "_delivery-failed.md")
                     _atomic_write(notice, "---\nfrom: connector\nsource: local\nsubject: delivery failed\n---\n\n"
                                   "A reply could not be delivered within %d s and was quarantined as %s.\n"
-                                  % (age, os.path.basename(path)))
-                    if route == "public":
-                        _chown_if_public(notice)
-                    log("dead-lettered", os.path.basename(path), "after", age, "s")
+                                  % (age, os.path.basename(path)), owner=_owner(route))
+                    log("dead-lettered", route, "after", age, "s")
                 continue
             record = _set_state(ledger, record, "delivered")
         if record.get("state") in ("delivered", "ack_pending"):
             record = _set_state(ledger, record, "ack_pending")
-            if not external_ack(mid):
+            if not external_ack(mid, route):
                 if age < DEADLETTER_AFTER_SEC:
                     continue  # delivered; retry only the acknowledgement next pass
                 log("ack gave up after", age, "s; reply was delivered", mid)
-            record = _set_state(ledger, record, "acked")
+                record = _set_state(ledger, record, "ack_expired")
+            else:
+                record = _set_state(ledger, record, "acked")
         _move(path, archive_dir)
         handled += 1
-        log("delivered + acked", mid)
+        log("archived reply", mid)
     return handled
 
 
@@ -755,14 +818,11 @@ def _process_public_operator_dms():
     sent = 0
     for name in sorted(os.listdir(PUBLIC_OPERATOR_DM)):
         path = os.path.join(PUBLIC_OPERATOR_DM, name)
-        if not name.endswith(".md") or name.startswith(".") or not os.path.isfile(path):
+        if not name.endswith(".md") or name.startswith(".") or not (os.path.islink(path) or os.path.isfile(path)):
             continue
-        try:
-            _front, parsed_body = parse_reply(path)
-            body = (parsed_body if parsed_body is not None else open(path, encoding="utf-8").read()).strip()
-        except OSError:
-            continue
-        if not body:
+        _, parsed_body = parse_reply(path, allow_plain=True)
+        body = (parsed_body or "").strip()
+        if not body or len(body) > MAX_REPLY_CHARS:
             _move(path, PUBLIC_QUARANTINE)
             continue
         idem = hashlib.sha256((name + "\n" + body).encode()).hexdigest()[:40]
@@ -772,14 +832,17 @@ def _process_public_operator_dms():
         if outcome == "ok":
             _move(path, PUBLIC_ARCHIVE)
             sent += 1
-            log("public escalation DM delivered:", name)
+            log("public escalation DM delivered")
     return sent
 
 
 def process_outbox_once():
-    handled = _process_one_outbox(OUTBOX, ARCHIVE, QUARANTINE, INBOX, route="internal")
+    handled = 0
+    for route, root in _chambers().items():
+        out = os.path.join(root, "messages", "outbox")
+        handled += _process_one_outbox(out, os.path.join(out, "archive"), os.path.join(out, "quarantine"),
+                                       os.path.join(root, "messages", "inbox"), route)
     if PUBLIC_CHAMBER:
-        handled += _process_one_outbox(PUBLIC_OUTBOX, PUBLIC_ARCHIVE, PUBLIC_QUARANTINE, PUBLIC_INBOX, route="public")
         _process_public_operator_dms()
     return handled
 
@@ -789,20 +852,25 @@ def outbox_loop():
         try:
             process_outbox_once()
         except OSError as exc:
-            log("outbox error:", exc)
+            log("outbox error:", type(exc).__name__)
         time.sleep(POLL_SEC)
 
 
 def main(argv):
     mode = argv[1] if len(argv) > 1 else "run"
-    _ensure_dirs()
+    try:
+        validate_routes()
+    except ValueError as exc:
+        print("configuration error:", exc, file=sys.stderr)
+        return 2
     if mode == "check":
-        print(json.dumps({"chamber": CHAMBER, "state": STATE, "lark_cli": LARK, "profile_set": bool(PROFILE),
+        print(json.dumps({"routes": list(_chambers()), "trust_tenant": TRUST_TENANT, "profile_set": bool(PROFILE),
                           "bot_name_set": bool(BOT_NAME), "bot_open_id_set": bool(BOT_OPEN_ID),
                           "deadletter_after_sec": DEADLETTER_AFTER_SEC,
                           "context_messages": CONTEXT_MESSAGES,
                           "external_ack": ack_supported()}, indent=1))
         return 0
+    _ensure_dirs()
     if mode == "once":
         print("handled", process_outbox_once())
         return 0

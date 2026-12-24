@@ -1,62 +1,133 @@
-# Dual-Chamber Isolation & Production Architecture
+# One bot, separate workspaces
 
-This document summarizes the production architecture built on top of `cryo-feishu-bot-starter` for operating one Feishu/Lark bot across **both trusted internal R&D chats and untrusted external/public groups** without leaking internal repositories, host filesystems, or credentials.
-
-## 1. High-Level Architecture
+A **chamber** is a Cryochamber working directory with its own agent, inbox,
+outbox, notes and execution policy. One connector holds the Feishu bot profile.
+Only that connector consumes events and delivers queued replies.
 
 ```mermaid
 flowchart LR
-    U_INT["Internal Group / Internal DM"] -->|WebSocket im.message.receive_v1| CONN["feishu_connector.py (privileged)"]
-    U_PUB["External / Public Group"] -->|WebSocket im.message.receive_v1| CONN
-
-    CONN -.->|"Instant Ack Reaction (GoGoGo)"| U_INT
-    CONN -.->|"Instant Ack Reaction (GoGoGo)"| U_PUB
-
-    CONN -->|"route=internal (external=False / allowlist)"| IN_INT["Internal Chamber\nmessages/inbox/"]
-    CONN -->|"route=public (fail-closed default + chown)"| IN_PUB["Public Chamber\nmessages/inbox/"]
-
-    subgraph INTERNAL["Internal Chamber (privileged / internal user)"]
-        IN_INT --> CRYO_INT["Cryochamber Daemon (internal)"]
-        CRYO_INT --> AGENT_INT["Internal Agent\n(full docs, repos, bridges)"]
-        AGENT_INT --> OUT_INT["messages/outbox/"]
-    end
-
-    subgraph PUBLIC["Public Chamber (unprivileged user + systemd Mount Namespace)"]
-        IN_PUB --> CRYO_PUB["Cryochamber Daemon (public)\nProtectSystem=strict\nInaccessiblePaths=internal,/root,/mnt/c,/mnt/d"]
-        CRYO_PUB --> AGENT_PUB["Public Agent\n(public docs only, zero credentials)"]
-        AGENT_PUB --> OUT_PUB["messages/outbox/"]
-        AGENT_PUB --> ESC_PUB["messages/operator_dm/"]
-    end
-
-    OUT_INT -->|"Append INTERNAL_BOT_SIGNATURE"| CONN
-    OUT_PUB -->|"Append PUBLIC_BOT_SIGNATURE"| CONN
-    ESC_PUB -->|"Strip frontmatter & DM OPERATOR_OPEN_ID"| CONN
+    F[Feishu] -->|event| C[Connector]
+    C -->|trusted chats| I[Internal]
+    C -->|explicit project chats| P[Project]
+    C -->|other chats| U[Public]
+    I -->|outbox| V[Check source receipt]
+    P -->|outbox| V
+    U -->|outbox| V
+    V -->|match| C
+    V -->|mismatch| Q[Quarantine]
+    U -->|operator_dm| C
+    C -->|reply or fixed operator DM| F
 ```
 
-## 2. Core Design Pillars
+## Choose a routing policy
 
-### A. Fail-Closed Dual-Chamber Routing (`connector/feishu_connector.py`)
-When `PUBLIC_CHAMBER_DIR` is configured, every inbound message passes through `route_for_event(ev)`:
+| Mode | Connector configuration | Destination for unmatched messages |
+| --- | --- | --- |
+| Single | Leave extra directories, users and chat lists empty | Internal. Use only where all participants are trusted. |
+| Dual | Add a separate `PUBLIC_CHAMBER_DIR` and list trusted chats in `INTERNAL_CHAT_IDS` | Public |
+| Three chambers | Add both `PROJECT_CHAMBER_DIR` and `PROJECT_CHAT_IDS` to the dual configuration | Public |
 
-1. **Explicit overrides first**: `PUBLIC_CHAT_IDS` always routes to `public`; `INTERNAL_CHAT_IDS` routes to `internal`.
-2. **Automatic Feishu metadata verification (cached)**:
-   - **Group chats**: queries `GET /open-apis/im/v1/chats/{chat_id}` — only `external === false` routes to `internal`.
-   - **Direct messages (`p2p`)**: `OPERATOR_OPEN_ID` or verified in-tenant users (`GET /open-apis/contact/v3/users/{open_id}`) route to `internal`.
-3. **Fail-closed default**: any unknown, external, or API-lookup-failed chat defaults to `public`.
-4. **Per-route automatic signatures**: `deliver()` appends `INTERNAL_BOT_SIGNATURE` for internal replies and `PUBLIC_BOT_SIGNATURE` for public replies (deduplicating if already present).
+All modes accept direct messages and group mentions. In multi-chamber mode,
+lists take precedence over sender metadata. A direct message from
+`OPERATOR_OPEN_ID` goes to the internal chamber unless explicitly listed
+elsewhere. Use `PUBLIC_CHAT_IDS` to keep specific conversations public.
 
-### B. Three-Layer OS-Level Isolation
-Prompt instructions alone cannot stop prompt injection if the agent process can read internal files. We enforce isolation at the OS and kernel layers:
+The connector rejects overlapping lists, incomplete project settings, nested
+chamber roots and symlinked queue directories at startup. It never infers a
+project from a display name, keyword, mention or previous conversation.
 
-1. **DAC User Isolation**: internal chamber and credentials (`/root/.ssh`, `/root/.lark-cli`, `.secrets`, internal chamber dir) are `chmod 700` owned by the internal user; the public chamber runs as an unprivileged user (`PUBLIC_CHAMBER_USER`, with `_chown_if_public()` transferring inbox file ownership).
-2. **Kernel Mount Namespace (`templates/systemd/cryo-public-chamber.service`)**: `ProtectSystem=strict`, `PrivateTmp=true`, `NoNewPrivileges=true`, `ReadWritePaths=<public-chamber> <public-home>/.codex`, and `InaccessiblePaths=<internal-chamber> /root /mnt/c /mnt/d`. Even world-readable Windows WSL2 drives (`/mnt/c`, `/mnt/d`) are completely hidden from the public chamber.
-3. **Zero-Credential Escalation Bridge (`scripts/escalate-to-operator.sh`)**: the public chamber holds **zero** Feishu app secrets, SSH keys, or internal API keys. When a public user reports a bug, the public agent writes a ticket to `messages/operator_dm/`; the privileged connector polls `operator_dm/`, strips YAML frontmatter via `parse_reply()`, and delivers it privately to `OPERATOR_OPEN_ID`.
-4. **Isolated LLM State**: copy only the minimal model auth file into the public user's home so session history and memory SQLite databases are never shared across chambers.
+### Example for three chambers
 
-### C. Responsive UX & Operational Hardening
-- **Instant Emoji Ack Reaction (`FEISHU_ACK_REACTION_EMOJI`)**: right after claiming an inbound message, the connector spawns a non-blocking daemon thread calling `lark-cli im reactions create` (e.g. `GoGoGo` for Feishu's "冲!" reaction) so users get immediate visual confirmation that the bot has started working.
-- **`lark-cli >= 1.0` Event Stream Keep-Open**: `event consume` treats `stdin=DEVNULL` as a graceful shutdown signal; the connector holds `stdin=subprocess.PIPE` open for the child's lifetime.
-- **Proxy-Bypass Media & Attachment Helpers**: `scripts/feishu-send-image.sh` and `scripts/feishu-download-attachment.sh` bypass local HTTP/SOCKS proxies (`LARK_CLI_NO_PROXY=1`, unsetting `HTTP_PROXY`/`HTTPS_PROXY`) so Feishu API/CDN uploads and downloads succeed on machines that route LLM traffic through a local proxy, with automatic SHA-256 verification.
-- **Windows WSL2 24/7 Keep-Alive (`templates/windows/install-wsl2-keepalive.ps1`)**: prevents WSL2's idle VM auto-shutdown from terminating background `systemd` bot services when no interactive terminal is attached.
-- **Multi-Tier Model Wrapper with Proxy Split (`templates/scripts/codex-cryo-wrapper.sh`)**: supports configurable model/effort tiers (`CRYO_CODEX_MODEL`, `CRYO_CODEX_EFFORT`, `CRYO_CODEX_SANDBOX`) and routes LLM API calls through an optional local proxy (`LLM_HTTP_PROXY`) while keeping Feishu/Lark traffic direct (`NO_PROXY` + `LARK_CLI_NO_PROXY=1`).
-- **Continuous Lesson Recording (`scripts/record-lesson.sh`)**: lets the agent append field-tested troubleshooting lessons as `candidate` entries into a local markdown knowledge log and optionally DM the operator for promotion to `verified`.
+Set the following in the connector's private environment. Replace the paths
+and synthetic IDs locally. Never share the connector environment with a worker.
+
+```dotenv
+PUBLIC_CHAMBER_DIR=/srv/example/public
+PROJECT_CHAMBER_DIR=/srv/example/project
+INTERNAL_CHAT_IDS=oc_ExampleTeam
+PUBLIC_CHAT_IDS=oc_ExampleGuests
+PROJECT_CHAT_IDS=oc_ExampleProject,oc_ExampleReview
+PROJECT_BOT_SIGNATURE="Project helper"
+FEISHU_TRUST_TENANT=0
+FEISHU_CONTEXT_MESSAGES=10
+FEISHU_ACK_REACTION_EMOJI=GoGoGo
+```
+
+Context is optional and defaults to zero. Enable it only where the bot may
+read recent messages. The reaction confirms intake only. Keep the fallback
+`BOT_SIGNATURE` suitable for public display. Route-specific signatures override it.
+
+**Upgrading from automatic routing.** Unknown chats now stay public by default.
+To restore tenant lookup, set `FEISHU_TRUST_TENANT=1` only if every tenant
+member may access the internal worker. In that mode the connector checks
+group metadata for `external=false` or a matching directory user for direct
+messages. A failed lookup stays public. Decisions are checked on each event.
+
+## Protect the handoff
+
+1. Pre-create separate chamber roots and `messages/{inbox,outbox}`, with
+   `archive` and `quarantine` under each outbox. Also create
+   `messages/operator_dm` in the public chamber. Keep the connector's state,
+   profile, environment, executable and service definitions outside worker
+   access. Use a single connector process per profile.
+2. Use separate unprivileged accounts and isolated homes. An administrator
+   must protect the queue directories and their parents against replacement.
+   Give each worker access only to its queues, local notes and reviewed tools.
+   Ensure the connector can read worker-created mode-0600 replies and move
+   them to the correct archive. For separate accounts, configure
+   `PUBLIC_CHAMBER_USER` and `PROJECT_CHAMBER_USER` for inbound file ownership.
+   The connector needs permission to transfer ownership. A blank user keeps
+   the connector as owner. Verify both directions with synthetic files under
+   the actual service accounts before connecting to Feishu.
+3. Render the [connector](../templates/systemd/feishu-connector.service),
+   [public](../templates/systemd/cryo-public-chamber.service) and optional
+   [project](../templates/systemd/cryo-project-chamber.service) units.
+   Enable the applicable queue write paths and hide the project root from
+   the public unit. Adapt the filesystem rules to your mount layout. The
+   service examples alone cannot establish file permissions or prevent
+   arbitrary network access.
+4. Install only the required helpers in each worker. Run
+   `scripts/feishu-reply.sh` in that worker's directory. The public escalation
+   helper submits a separate ticket to a fixed operator. Treat ticket text
+   as untrusted. Keep direct-send tools, privileged bridges, SSH keys,
+   private prompts and internal knowledge out of the public chamber.
+
+### Reply verification and migration
+
+The connector records a digest of the source message ID, chat ID and chamber
+in its private `seen/` directory. In multi-chamber mode, a missing or mismatched
+receipt sends the outbox item to quarantine before any send, fallback or
+acknowledgement. The delivery ledger still deduplicates identical replies.
+When available, `external-ack` runs from the originating chamber directory.
+Single-chamber mode retains compatibility with manually queued replies.
+
+**Before upgrading**, drain verified replies on the previous version. Preserve
+the old state and back up pending items. Old `seen` markers lack routing data,
+so pending multi-chamber replies from that version will be quarantined. Inspect
+them individually against their original messages. Never fabricate receipts
+or replay an ambiguous delivery. When changing trust boundaries, review
+outstanding receipts and drain queues before reassigning chats.
+
+## Agent settings and knowledge
+
+Copy the [Codex wrapper](../templates/scripts/codex-cryo-wrapper.sh) to
+`scripts/` inside each chamber and set its absolute path as the local
+`cryo.toml` agent. The wrapper pins the outbox to that directory. Configure
+the worker service independently.
+
+| Setting | Effect |
+| --- | --- |
+| `CRYO_ROUTE` | `internal` (default), `public` or `project` |
+| `CRYO_CODEX_MODEL`, `CRYO_CODEX_EFFORT` | Optional model, effort defaults to `high` |
+| `PROJECT_CODEX_MODEL`, `PROJECT_CODEX_EFFORT` | Project overrides |
+| `PUBLIC_CODEX_MODEL`, `PUBLIC_CODEX_EFFORT` | Public overrides |
+| `CRYO_CODEX_SANDBOX` | `workspace-write` or `read-only`. Read-only agents need a separate writer to enqueue replies. |
+| `LLM_HTTP_PROXY`, `LLM_HTTPS_PROXY`, `LLM_NO_PROXY` | Optional proxy settings. There is no automatic direct fallback on failure. |
+
+Keep each worker's reviewed Markdown in its own ignored `knowledge/` directory.
+Run `python3 scripts/search-kb.py "release procedure" --limit 5` to search
+literal text locally. The helper skips hidden entries, links and files over
+1 MiB, and emits bounded excerpts. Only install the helper inside the intended
+chamber. Keep its input directory read-only to workers. Review every excerpt
+before sharing it. Candidate notes from `scripts/record-lesson.sh` stay outside
+the searchable collection until reviewed.

@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -87,7 +88,9 @@ class WrapperTests(unittest.TestCase):
         self.assertFalse((self.base / "must-not-exist").exists())
 
     def test_consult_agy_dry_run_round_cap_and_fake_exec(self):
-        script = ROOT / "scripts/consult-agy.sh"
+        script = self.base / "scripts/consult-agy.sh"
+        script.parent.mkdir()
+        shutil.copy2(ROOT / "scripts/consult-agy.sh", script)
         # 1. Dry-run succeeds without calling agy
         env = dict(os.environ, DRY_RUN="1")
         r = subprocess.run(
@@ -111,7 +114,7 @@ class WrapperTests(unittest.TestCase):
         fake_agy.chmod(0o755)
         env2 = dict(os.environ, AGY_BIN=str(fake_agy), DRY_RUN="0")
         task_id = "test-fake-agy-unit"
-        collab_dir = ROOT / "work" / task_id
+        collab_dir = self.base / "work" / task_id
         try:
             r_exec = subprocess.run(
                 [str(script), "--task-id", task_id, "--mode", "review", "--round", "2", "--stdin"],
@@ -126,7 +129,6 @@ class WrapperTests(unittest.TestCase):
             self.assertIn("APPROVE:", collab_md)
         finally:
             if collab_dir.exists():
-                import shutil
                 shutil.rmtree(collab_dir)
 
 

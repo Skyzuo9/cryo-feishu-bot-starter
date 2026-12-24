@@ -1,6 +1,6 @@
 # Setup and service guide
 
-Start with the [one-page quickstart](../README.md), then complete these checks before a live canary.
+Use the [quickstart](../README.md) for trusted single-chamber use. For mixed audiences, first configure [separate workers and queue permissions](architecture-dual-chamber.md). Complete the checks below before a live canary.
 
 ## 1. Feishu and lark-cli
 
@@ -29,7 +29,7 @@ Set the lark-cli auth/config directory to `0700` and every credential/backup fil
 scripts/smoke-test.sh
 python3 -m unittest discover -s tests -v
 python3 -m py_compile connector/feishu_connector.py scripts/*.py tests/*.py tests/fakes/*
-for file in scripts/*.sh templates/ssh/*.sh; do bash -n "$file"; done
+for file in scripts/*.sh templates/ssh/*.sh templates/scripts/*.sh; do bash -n "$file"; done
 python3 scripts/secret-scan.py
 git diff --check
 ```

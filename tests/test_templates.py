@@ -49,12 +49,21 @@ class TemplateTests(unittest.TestCase):
         defaults = {
             "OUTBOX_POLL_SEC", "DEADLETTER_AFTER_SEC", "MAX_REPLY_CHARS",
             "FEISHU_CONTEXT_MESSAGES", "FEISHU_ACK_REACTION_EMOJI",
-            "PUBLIC_CHAMBER_USER",
+            "FEISHU_TRUST_TENANT",
             "LARK_CLI_IDENTITY", "FEISHU_SCAN_AS_PRIMARY", "FEISHU_SCAN_AS_FALLBACK",
         }
+        optional = {
+            "PUBLIC_CHAMBER_USER", "PUBLIC_CHAMBER_DIR", "PUBLIC_CHAT_IDS", "INTERNAL_CHAT_IDS",
+            "PROJECT_CHAMBER_DIR", "PROJECT_CHAMBER_USER", "PROJECT_CHAT_IDS",
+            "INTERNAL_BOT_SIGNATURE", "PUBLIC_BOT_SIGNATURE", "PROJECT_BOT_SIGNATURE",
+        }
+        self.assertTrue(optional <= names)
         for line in env_text.splitlines():
             if line and not line.startswith("#") and "=" in line:
                 key, value = line.split("=", 1)
+                if key in optional:
+                    self.assertEqual(value, "", key)
+                    continue
                 self.assertTrue(value, key)
                 if key not in defaults:
                     self.assertIn("REPLACE_WITH_", value, key)
