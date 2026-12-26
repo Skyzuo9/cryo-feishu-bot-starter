@@ -151,6 +151,10 @@ For each inbox item:
 - If the message asks about code, read the local source tree before answering.
 - If the message asks for a public group update, use `proactive-post.sh --chat`
   only after verifying the target chat.
+- If the message requests layout validation, derivation, or approval, delegate
+  computation to `scripts/layout/run-proposal.sh` and approvals to
+  `scripts/layout/confirm-proposal.sh` rather than hand-computing coordinates
+  or sharing raw CAD/3D originals (see `docs/layout-proposal-workflow.md`).
 
 ## Capability boundary
 

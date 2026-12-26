@@ -1,0 +1,64 @@
+# Per-group isolation & approval policy template for stateless Layout Engine workflows.
+# Copy to config/station-groups.yaml (keep local overrides out of Git) and replace REPLACE_WITH_* values.
+#
+# Fail-closed defaults:
+# - Unregistered chat_id is always rejected.
+# - write_enabled defaults to false and dry_run defaults to true.
+# - Raw CAD/3D engineering originals are never broadcast to groups.
+# - Boolean flags must be strict YAML booleans (true / false), never quoted strings.
+
+defaults:
+  write_enabled: false
+  dry_run: true
+  allow_raw_asset_export: false
+  max_cards_per_hour: 20
+  approval_ttl_sec: 86400
+  allowed_modes:
+    - validate
+    - derive
+  forbidden_modes:
+    - from_scratch
+  forbidden_raw_extensions:
+    - .step
+    - .stp
+    - .x_t
+    - .x_b
+    - .sldprt
+    - .sldasm
+    - .glb
+    - .gltf
+    - .usd
+    - .usda
+    - .usdc
+    - .usdz
+    - .blend
+    - .stl
+  writable_fields_whitelist:
+    - layout_proposal_id
+    - layout_status
+    - layout_metrics_summary
+    - layout_preview_url
+
+groups:
+  oc_REPLACE_WITH_CANARY_CHAT_ID:
+    station_id: station-alpha
+    display_name: "Station Alpha Canary Group"
+    approver_open_ids:
+      - ou_REPLACE_WITH_APPROVER_OPEN_ID
+    write_enabled: false
+    dry_run: true
+    allow_raw_asset_export: false
+    allowed_workcell_ids:
+      - station-alpha
+
+  oc_REPLACE_WITH_PILOT_CHAT_ID:
+    station_id: station-beta
+    display_name: "Station Beta Pilot Group"
+    approver_open_ids:
+      - ou_REPLACE_WITH_APPROVER_OPEN_ID
+      - ou_REPLACE_WITH_BACKUP_APPROVER_OPEN_ID
+    write_enabled: false
+    dry_run: true
+    allow_raw_asset_export: false
+    allowed_workcell_ids:
+      - station-beta

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Shared zero-hardcoding environment loader for Cryo Feishu Bot scripts.
+# Separates immutable code (BOT_ROOT) from mutable data (BOT_DATA_ROOT) for
+# bare-metal, WSL2, container, and shared-volume deployments.
+#
+# Caller-provided environment variables always take precedence over .env.
+# Set BOT_SKIP_DOTENV=1 to skip sourcing $BOT_ROOT/.env entirely.
+
+_ENV_LOADER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+export BOT_ROOT="${BOT_ROOT:-$_ENV_LOADER_ROOT}"
+
+_ORIG_CHAMBER_DIR="${CHAMBER_DIR-}"
+_ORIG_BOT_DATA_ROOT="${BOT_DATA_ROOT-}"
+_ORIG_BOT_WORK_DIR="${BOT_WORK_DIR-}"
+_ORIG_BOT_STATE_DIR="${BOT_STATE_DIR-}"
+_ORIG_FEISHU_OUTBOX_DIR="${FEISHU_OUTBOX_DIR-}"
+_ORIG_STATION_GROUPS_CONFIG="${STATION_GROUPS_CONFIG-}"
+_ORIG_LAYOUT_ENGINE_URL="${LAYOUT_ENGINE_URL-}"
+_ORIG_WORKCELL_PREVIEW_URL="${WORKCELL_PREVIEW_URL-}"
+
+if [ "${BOT_SKIP_DOTENV:-0}" != "1" ] && [ -f "$BOT_ROOT/.env" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$BOT_ROOT/.env"
+  set +a
+fi
+
+[ -n "$_ORIG_CHAMBER_DIR" ] && export CHAMBER_DIR="$_ORIG_CHAMBER_DIR"
+[ -n "$_ORIG_BOT_DATA_ROOT" ] && export BOT_DATA_ROOT="$_ORIG_BOT_DATA_ROOT"
+[ -n "$_ORIG_BOT_WORK_DIR" ] && export BOT_WORK_DIR="$_ORIG_BOT_WORK_DIR"
+[ -n "$_ORIG_BOT_STATE_DIR" ] && export BOT_STATE_DIR="$_ORIG_BOT_STATE_DIR"
+[ -n "$_ORIG_FEISHU_OUTBOX_DIR" ] && export FEISHU_OUTBOX_DIR="$_ORIG_FEISHU_OUTBOX_DIR"
+[ -n "$_ORIG_STATION_GROUPS_CONFIG" ] && export STATION_GROUPS_CONFIG="$_ORIG_STATION_GROUPS_CONFIG"
+[ -n "$_ORIG_LAYOUT_ENGINE_URL" ] && export LAYOUT_ENGINE_URL="$_ORIG_LAYOUT_ENGINE_URL"
+[ -n "$_ORIG_WORKCELL_PREVIEW_URL" ] && export WORKCELL_PREVIEW_URL="$_ORIG_WORKCELL_PREVIEW_URL"
+
+export BOT_DATA_ROOT="${BOT_DATA_ROOT:-${CHAMBER_DIR:-$BOT_ROOT}}"
+export BOT_WORK_DIR="${BOT_WORK_DIR:-$BOT_DATA_ROOT/work}"
+export BOT_STATE_DIR="${BOT_STATE_DIR:-$BOT_DATA_ROOT/state}"
+export FEISHU_OUTBOX_DIR="${FEISHU_OUTBOX_DIR:-$BOT_DATA_ROOT/messages/outbox}"
+export STATION_GROUPS_CONFIG="${STATION_GROUPS_CONFIG:-$BOT_ROOT/config/station-groups.yaml}"
+export LAYOUT_ENGINE_URL="${LAYOUT_ENGINE_URL:-http://127.0.0.1:8780}"
+export WORKCELL_PREVIEW_URL="${WORKCELL_PREVIEW_URL:-}"
+
+unset _ENV_LOADER_ROOT _ORIG_CHAMBER_DIR _ORIG_BOT_DATA_ROOT _ORIG_BOT_WORK_DIR \
+  _ORIG_BOT_STATE_DIR _ORIG_FEISHU_OUTBOX_DIR _ORIG_STATION_GROUPS_CONFIG \
+  _ORIG_LAYOUT_ENGINE_URL _ORIG_WORKCELL_PREVIEW_URL

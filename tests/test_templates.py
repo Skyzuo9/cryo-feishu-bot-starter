@@ -18,6 +18,7 @@ class TemplateTests(unittest.TestCase):
             "templates/systemd/cryo-public-chamber.service",
             "templates/supervisord/feishu-connector.conf",
             "templates/scripts/codex-cryo-wrapper.sh",
+            "templates/config/station-groups.example.yaml",
             "templates/windows/install-wsl2-keepalive.ps1",
             "templates/crontab.active-node.example",
             "templates/ssh/config.example",
@@ -56,6 +57,8 @@ class TemplateTests(unittest.TestCase):
             "PUBLIC_CHAMBER_USER", "PUBLIC_CHAMBER_DIR", "PUBLIC_CHAT_IDS", "INTERNAL_CHAT_IDS",
             "PROJECT_CHAMBER_DIR", "PROJECT_CHAMBER_USER", "PROJECT_CHAT_IDS",
             "INTERNAL_BOT_SIGNATURE", "PUBLIC_BOT_SIGNATURE", "PROJECT_BOT_SIGNATURE",
+            "BOT_DATA_ROOT", "BOT_WORK_DIR", "BOT_STATE_DIR",
+            "STATION_GROUPS_CONFIG", "LAYOUT_ENGINE_URL", "WORKCELL_PREVIEW_URL",
         }
         self.assertTrue(optional <= names)
         for line in env_text.splitlines():
@@ -94,6 +97,15 @@ class TemplateTests(unittest.TestCase):
         script = ROOT / "templates/ssh/known-hosts-setup.sh"
         self.assertTrue(stat.S_IMODE(script.stat().st_mode) & stat.S_IXUSR)
         subprocess.run(["bash", "-n", str(script)], check=True)
+        for sh_rel in [
+            "scripts/lib/env-loader.sh",
+            "scripts/layout/run-proposal.sh",
+            "scripts/layout/confirm-proposal.sh",
+            "templates/scripts/codex-cryo-wrapper.sh",
+        ]:
+            sh_path = ROOT / sh_rel
+            self.assertTrue(stat.S_IMODE(sh_path.stat().st_mode) & stat.S_IXUSR, sh_rel)
+            subprocess.run(["bash", "-n", str(sh_path)], check=True)
 
     def test_fake_only_smoke(self):
         env = dict(os.environ)

@@ -31,9 +31,12 @@ if ! [[ "$EFFORT" =~ ^[a-z]+$ ]]; then
 fi
 
 # An unreachable proxy must not silently switch the model to a direct connection.
-if [ -n "${LLM_HTTP_PROXY:-}" ]; then
-  export HTTP_PROXY="$LLM_HTTP_PROXY" HTTPS_PROXY="${LLM_HTTPS_PROXY:-$LLM_HTTP_PROXY}"
-  export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY"
+if [ -n "${LLM_HTTP_PROXY:-}" ] || [ -n "${LLM_HTTPS_PROXY:-}" ]; then
+  if [ -n "${LLM_HTTP_PROXY:-}" ]; then
+    export HTTP_PROXY="$LLM_HTTP_PROXY" http_proxy="$LLM_HTTP_PROXY"
+  fi
+  export HTTPS_PROXY="${LLM_HTTPS_PROXY:-${LLM_HTTP_PROXY:-}}"
+  export https_proxy="$HTTPS_PROXY"
 fi
 export NO_PROXY="${LLM_NO_PROXY:-localhost,127.0.0.1,.feishu.cn,.feishucdn.com,.larkoffice.com}"
 export no_proxy="$NO_PROXY" LARK_CLI_NO_PROXY=1

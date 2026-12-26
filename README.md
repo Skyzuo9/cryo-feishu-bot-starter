@@ -100,10 +100,10 @@ Public Cryochamber v0.2.6 does **not** provide `external-ack`; the connector pro
 ```text
 .
 ├── connector/feishu_connector.py    websocket + context injection + exact-reply reference
-├── scripts/                         reply/status wrappers, smoke, scans
-├── templates/                       systemd, supervisord, cron, SSH
+├── scripts/                         reply/status wrappers, layout client, env loader, smoke, scans
+├── templates/                       systemd, supervisord, cron, SSH, station-groups policy
 ├── tests/                           hermetic fakes and contracts
-├── docs/                            deployment, prompt, and operating details
+├── docs/                            deployment, prompt, layout workflow, and operating details
 └── messages/{inbox,outbox}/         local handoff directories
 ```
 
@@ -120,6 +120,7 @@ claim & fast first reply → orient → work / offload → record → TODO → h
 ## Detailed guides
 
 - [Routing, worker isolation and local knowledge search](docs/architecture-dual-chamber.md)
+- [Stateless layout proposal & CAS approval workflow](docs/layout-proposal-workflow.md)
 - [Codex + Antigravity bounded collaboration protocol](docs/codex-agy-collaboration.md)
 - [Setup and service templates](docs/setup-guide.md)
 - [Feishu app, identities, scopes, and routing](docs/feishu-routing.md)

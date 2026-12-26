@@ -86,6 +86,19 @@ These rules are meant to be injected into the agent alongside
   `RESULT.md`, and gates before replying to users; close the `tmux` session
   once the job reaches a terminal state.
 
+## Structured layout proposals & approvals (optional)
+
+- When handling layout validation, derivation, or review requests, never
+  hand-compute coordinates or pass/fail metrics in free text. Call
+  `scripts/layout/run-proposal.sh` against the external stateless Layout Engine
+  and return the rendered review card, Before/After PNG, and read-only viewer
+  link.
+- Never distribute raw CAD/3D engineering originals (`.step`, `.sldasm`,
+  `.glb`, `.usd`, `.blend`, `.stl`, etc.) to a Feishu group.
+- Process approver confirmations only through `scripts/layout/confirm-proposal.sh`
+  using the exact quoted reply (`confirm <8hex>` or `确认 <8hex>`) and CAS
+  snapshot verification. See `docs/layout-proposal-workflow.md`.
+
 ## Session lifecycle
 
 - Claim inbox messages and satisfy **Fast first reply** before background work.
