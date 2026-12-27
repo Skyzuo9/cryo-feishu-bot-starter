@@ -101,6 +101,7 @@ class TemplateTests(unittest.TestCase):
             "scripts/lib/env-loader.sh",
             "scripts/layout/run-proposal.sh",
             "scripts/layout/confirm-proposal.sh",
+            "scripts/run-worker.sh",
             "templates/scripts/codex-cryo-wrapper.sh",
         ]:
             sh_path = ROOT / sh_rel

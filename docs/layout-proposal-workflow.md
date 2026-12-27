@@ -80,26 +80,31 @@ config path (for example `config/station-groups.yaml`) and set
 
 ## 8-Gate Exact-Quote Confirmation (`confirm-proposal.sh`)
 
+Each unique proposal snapshot automatically receives a per-station human label
+(`V1`, `V2`, `V3`, ...) while the backend continues to index and lock on the
+full `proposal_sha256`.
+
 To approve a `READY` (`publishable=true`) proposal, an authorized approver
-quotes the exact review card and replies with a single line:
+quotes the exact **delivered review card** (not the preview image or original
+request message) and replies with a single line:
 
 ```text
-confirm <8-hex-proposal-id>
+confirm V3    # or: 确认 V3 / confirm <8-hex> / 确认 <8-hex>
 ```
-
-(Chinese teams may equivalently reply `确认 <8-hex-proposal-id>`.)
 
 `scripts/layout/confirm-proposal.sh` enforces 8 gates before recording approval:
 
-1. **Single-line exact syntax & quote match:** Rejects newlines, trailing text,
+1. **Single-line exact syntax & quote match:** Rejects newlines, extra clauses,
    or mismatched `--quoted-proposal-id`.
 2. **Fail-closed group config & strict booleans:** Rejects unregistered chats
    or malformed configs.
 3. **Authorized approver:** `sender_open_id` must appear in `approver_open_ids`.
-4. **Full-SHA index & collision disambiguation:** Proposal records are stored
-   under `{chat_id}_{proposal_sha256}.json`. If two proposals ever share an
-   8-character prefix, confirmation fails closed with
-   `AMBIGUOUS_PROPOSAL_PREFIX` unless disambiguated with `--quoted-message-id`.
+4. **Full-SHA index & strict card-only quote binding:** Proposal records store
+   separate `review_card_message_id`, `preview_image_message_id`, and
+   `source_message_id`. Quoting the preview image or original request message
+   is explicitly rejected with actionable user guidance; prefix collisions fail
+   closed with `AMBIGUOUS_PROPOSAL_PREFIX` unless disambiguated with
+   `--quoted-message-id`.
 5. **Station rebind guard:** Rejects proposals whose `station_id` no longer
    matches the group's current binding (`STATION_REBOUND`).
 6. **No dry-run write promotion:** Proposals created in `--dry-run` / unsent
@@ -134,6 +139,28 @@ WSL2, and read-only containers backed by a shared volume:
 Caller-provided environment variables always take precedence over `$BOT_ROOT/.env`,
 and setting `BOT_SKIP_DOTENV=1` disables `.env` sourcing completely for strict
 container or test isolation.
+
+## Immediate Worker Completion Notification (`scripts/run-worker.sh`)
+
+When offloading a 2–15 minute job to a background `tmux` worker, wrap the
+command with `scripts/run-worker.sh` so the user receives an exact-ID Feishu
+notification within seconds of exit instead of waiting for a 20-minute
+hibernation wake-up:
+
+```bash
+scripts/run-worker.sh \
+  --task-id layout-v3 \
+  --chat oc_REPLACE_WITH_CANARY_CHAT_ID \
+  --message om_REPLACE_WITH_SOURCE_MESSAGE_ID \
+  --sender ou_REPLACE_WITH_APPROVER_OPEN_ID \
+  --title "Station Alpha layout check" \
+  -- <worker command ...>
+```
+
+On exit, `scripts/worker-complete.py` records the real process exit code in
+`work/<task-id>/STATE.json`, checks that `RESULT.md` exists, is non-empty, and
+is fresher than the task start time (`RESULT_STALE` guard), and immediately
+queues an idempotent exact-ID reply via `scripts/feishu-reply.sh`.
 
 ## Example Commands
 

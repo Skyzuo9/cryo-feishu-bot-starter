@@ -20,6 +20,7 @@ Usage:
   feishu_connector.py check      # print resolved, non-secret configuration
 Configuration is environment-only; see .env.example.
 """
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -71,8 +72,12 @@ CONTEXT_MESSAGES = max(0, min(50, int(ENV.get("FEISHU_CONTEXT_MESSAGES", "0"))))
 ACK_REACTION_EMOJI = ENV.get("FEISHU_ACK_REACTION_EMOJI", "").strip()
 CONTEXT_ITEM_CHARS = 300
 QUOTED_MAX_CHARS = 500
+CONTEXT_FETCH_TIMEOUT_SEC = 5
+INBOUND_WORKERS = 4
 SOURCE = "feishu"
 _handoff_lock = threading.Lock()
+_chat_locks_guard = threading.Lock()
+_chat_locks = {}
 
 
 CHAT_RE = re.compile(r"^oc_[A-Za-z0-9]+$")
@@ -378,7 +383,8 @@ def _fetch_quoted(parent_id):
     if not MSG_RE.match(parent_id or ""):
         return None
     data = _lark_json("im", "+messages-mget", "--message-ids", parent_id,
-                      "--as", "bot", "--format", "json")
+                      "--as", "bot", "--format", "json",
+                      timeout=CONTEXT_FETCH_TIMEOUT_SEC)
     if not data:
         return None
     payload = data.get("data") or {}
@@ -418,7 +424,8 @@ def _fetch_thread_context(thread_id, current_mid, limit):
         return []
     data = _lark_json("im", "+threads-messages-list", "--thread", thread_id,
                       "--as", "bot", "--order", "asc", "--no-reactions",
-                      "--page-size", str(limit), "--format", "json")
+                      "--page-size", str(limit), "--format", "json",
+                      timeout=CONTEXT_FETCH_TIMEOUT_SEC)
     if not data:
         return []
     payload = data.get("data") or {}
@@ -431,7 +438,8 @@ def _fetch_recent_chat(chat_id, current_mid, limit):
         return []
     data = _lark_json("im", "+chat-messages-list", "--chat-id", chat_id,
                       "--as", "bot", "--order", "desc", "--no-reactions",
-                      "--page-size", str(limit), "--format", "json")
+                      "--page-size", str(limit), "--format", "json",
+                      timeout=CONTEXT_FETCH_TIMEOUT_SEC)
     if not data:
         return []
     payload = data.get("data") or {}
@@ -442,9 +450,13 @@ def _fetch_recent_chat(chat_id, current_mid, limit):
 def _conversation_context(ev, chat, mid):
     """Return (kind, [(sender, excerpt), ...], quoted_or_none).
 
-    Uses pre-supplied event context when present; otherwise fetches via lark-cli
-    only when FEISHU_CONTEXT_MESSAGES > 0 (opt-in, best-effort).
+    Strictly enforces FEISHU_CONTEXT_MESSAGES (0 disables both inline and fetched
+    history) and NEVER expands an explicit thread lookup failure into whole-group
+    chat history (preventing cross-talk between concurrent group tasks).
     """
+    if CONTEXT_MESSAGES <= 0:
+        return "", [], None
+
     chat_type = str(ev.get("chat_type") or "")
     thread_id = str(ev.get("thread_id") or "")
     reply_to = str(ev.get("reply_to") or ev.get("parent_id") or "")
@@ -456,14 +468,14 @@ def _conversation_context(ev, chat, mid):
                                  QUOTED_MAX_CHARS)
         if qtext:
             quoted = (str(inline_quoted.get("sender") or "user"), qtext)
-    elif CONTEXT_MESSAGES > 0 and MSG_RE.match(reply_to):
+    elif MSG_RE.match(reply_to):
         quoted = _fetch_quoted(reply_to)
 
     inline_ctx = ev.get("context_messages")
     if isinstance(inline_ctx, list) and inline_ctx:
         kind = "thread" if (chat_type != "p2p" and THREAD_RE.match(thread_id)) else "chat"
         entries = []
-        for item in inline_ctx[-max(CONTEXT_MESSAGES, 20):]:
+        for item in inline_ctx[-CONTEXT_MESSAGES:]:
             if isinstance(item, dict):
                 txt = _compact_excerpt(_text_of(item.get("text") or item.get("content")), CONTEXT_ITEM_CHARS)
                 if txt:
@@ -471,13 +483,13 @@ def _conversation_context(ev, chat, mid):
         if entries:
             return kind, entries, quoted
 
-    if CONTEXT_MESSAGES <= 0:
-        return "", [], quoted
-
     if chat_type != "p2p" and THREAD_RE.match(thread_id):
         entries = _fetch_thread_context(thread_id, mid, CONTEXT_MESSAGES)
         if entries:
             return "thread", entries, quoted
+        # Never widen a failed thread read into whole-group chat history.
+        return "thread_unavailable", [], quoted
+
     entries = _fetch_recent_chat(chat, mid, CONTEXT_MESSAGES)
     if entries:
         return "chat", entries, quoted
@@ -537,6 +549,11 @@ def write_inbox(ev):
         lines.append("System note: %s context (chronological; use for follow-ups):" % label)
         for who, excerpt in convo_msgs:
             lines.append("> [%s] %s" % (who, excerpt))
+    elif convo_kind == "thread_unavailable":
+        lines.append(
+            "System note: thread context unavailable (not widened to whole-group chat); "
+            "if this follow-up is ambiguous, ask the user which task/proposal they mean."
+        )
     if quoted:
         qwho, qtext = quoted
         lines.append("System note: quoted parent message (target of 'this/that/above'):")
@@ -587,39 +604,56 @@ def _add_ack_reaction(mid, emoji_type=None):
     return False
 
 
-def consume_loop():
-    while True:
-        proc = None
+def _chat_lock(chat_id):
+    with _chat_locks_guard:
+        lock = _chat_locks.get(chat_id)
+        if lock is None:
+            lock = threading.Lock()
+            _chat_locks[chat_id] = lock
+        return lock
+
+
+def _handle_inbound_event(ev):
+    chat_key = str(ev.get("chat_id") or "_unknown")
+    with _chat_lock(chat_key):
         try:
-            # Keep stdin open via PIPE: lark-cli >=1.0 treats stdin EOF as a shutdown signal.
-            proc = subprocess.Popen(_lark("event", "consume", "im.message.receive_v1", "--as", "bot"),
-                                    stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True, bufsize=1)
-            for line in proc.stdout:
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(ev, dict) and ev.get("type", "im.message.receive_v1") == "im.message.receive_v1":
+            write_inbox(ev)
+        except (ValueError, TypeError, AttributeError, KeyError, OSError):
+            log("malformed event or metadata")
+
+
+def consume_loop():
+    with concurrent.futures.ThreadPoolExecutor(max_workers=INBOUND_WORKERS) as pool:
+        while True:
+            proc = None
+            try:
+                # Keep stdin open via PIPE: lark-cli >=1.0 treats stdin EOF as a shutdown signal.
+                proc = subprocess.Popen(_lark("event", "consume", "im.message.receive_v1", "--as", "bot"),
+                                        stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True, bufsize=1)
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
                     try:
-                        write_inbox(ev)
-                    except (ValueError, TypeError, AttributeError, KeyError):
-                        log("malformed event or metadata")
-        except OSError as exc:
-            log("consumer error:", type(exc).__name__)
-        finally:
-            if proc:
-                if proc.stdin:
-                    try:
-                        proc.stdin.close()
-                    except OSError:
-                        pass
-                if proc.poll() is None:
-                    proc.terminate()
-        log("consumer ended; restarting in 3s")
-        time.sleep(3)
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and ev.get("type", "im.message.receive_v1") == "im.message.receive_v1":
+                        # Offload context enrichment off the stdout reader while preserving per-chat order.
+                        pool.submit(_handle_inbound_event, ev)
+            except OSError as exc:
+                log("consumer error:", type(exc).__name__)
+            finally:
+                if proc:
+                    if proc.stdin:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                    if proc.poll() is None:
+                        proc.terminate()
+            log("consumer ended; restarting in 3s")
+            time.sleep(3)
 
 
 # ---------------------------------------------------------------- outbound

@@ -340,88 +340,300 @@ def _http_png_bytes(url: str, timeout: float = 30.0) -> bytes:
 
 
 def _fmt_val(value: Any, unit: str = "") -> str:
-    return "n/a" if value is None else f"{value}{unit}"
+    return "未计算" if value is None else f"{value}{unit}"
 
 
 def _fmt_delta_val(before: Any, after: Any, delta: Any, *, signed_int: bool = False) -> str:
     if before is None or after is None or delta is None:
-        return "-"
+        return "—"
     if signed_int:
-        return f"delta {int(delta):+d}"
-    return f"delta {float(delta):+.3f}"
+        return f"{int(delta):+d}"
+    return f"{float(delta):+.2f}"
 
 
-def format_feishu_card(proposal: dict[str, Any], *, preview_base_url: str = "", station_label: str = "") -> str:
+def _safe_station_slug(station_id: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(station_id or "default")).strip("_")
+    return slug or "default"
+
+
+def assign_or_lookup_version_label(state_dir: Path, station_id: str, full_sha: str) -> str:
+    """Assign a monotonic human-friendly label (V1, V2, V3...) per station, idempotent per SHA."""
+    ver_dir = state_dir / "layout-versions"
+    ver_dir.mkdir(parents=True, exist_ok=True)
+    slug = _safe_station_slug(station_id)
+    lock_path = ver_dir / f".{slug}.lock"
+    rec_path = ver_dir / f"{slug}.json"
+    sha_key = str(full_sha or "").lower()
+
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            data: dict[str, Any] = {"next": 1, "by_sha": {}}
+            if rec_path.is_file():
+                try:
+                    loaded = json.loads(rec_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("by_sha"), dict):
+                        data = loaded
+                except (ValueError, OSError):
+                    data = {"next": 1, "by_sha": {}}
+            by_sha = data["by_sha"]
+            if sha_key in by_sha:
+                return str(by_sha[sha_key])
+            num = int(data.get("next", len(by_sha) + 1))
+            label = f"V{num}"
+            by_sha[sha_key] = label
+            data["next"] = num + 1
+            _atomic_write_json(rec_path, data)
+            return label
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def translate_violation_human(v: dict[str, Any]) -> str:
+    """Deterministically translate engine violation codes into plain Chinese using verified numbers only."""
+    code = str(v.get("code") or "UNKNOWN")
+    target = str(v.get("target") or "未知对象")
+    msg = str(v.get("message") or "")
+    det = v.get("details") if isinstance(v.get("details"), dict) else {}
+
+    if code == "ACTIVE_OVERLAP":
+        a, b = det.get("device_a"), det.get("device_b")
+        area = det.get("overlap_area_m2")
+        pair = f"`{a}` 与 `{b}`" if (a and b) else f"`{target}`"
+        extra = f"（重叠面积约 {float(area):.3f} m²）" if isinstance(area, (int, float)) else ""
+        return f"设备碰撞：{pair} 发生空间重叠{extra}"
+
+    if code == "BENCH_OVERHANG":
+        inst = det.get("instance_id") or target
+        oh = det.get("max_overhang_m")
+        if isinstance(oh, (int, float)):
+            return f"超出台面：`{inst}` 悬挑出台面边缘约 {round(oh * 100, 1)} cm"
+        return f"超出台面：`{inst}` 超出所在工作台边界"
+
+    if code == "BENCH_OVERHANG_TOLERATED":
+        inst = det.get("instance_id") or target
+        return f"贴边告警：`{inst}` 略超单台面边界（仍在容差内，需确认接缝/固定方式）"
+
+    if code == "RAIL_LINE_OF_SIGHT_OCCLUDED":
+        inst = det.get("instance_id") or target.split(":")[-1]
+        blockers = det.get("blockers") or []
+        blk_str = "、".join(f"`{b}`" for b in blockers) if blockers else "前方设备"
+        return f"导轨被挡：`{inst}` 与导轨之间被 {blk_str} 遮挡，机械臂无法直达"
+
+    if code == "SERVICE_CLEARANCE_FAIL":
+        inst = det.get("instance_id") or target
+        req_m = det.get("required_m")
+        act_m = det.get("actual_min_gap_m")
+        blockers = det.get("blockers") or []
+        blk_note = f"，被 {'、'.join(f'`{b}`' for b in blockers)} 挡住" if blockers else ""
+        if isinstance(req_m, (int, float)) and isinstance(act_m, (int, float)):
+            short_cm = max(0.0, (req_m - act_m) * 100.0)
+            return (
+                f"维护空间不足：`{inst}` 维护侧仅剩 {round(act_m * 100)} cm"
+                f"（要求 {round(req_m * 100)} cm，差 {round(short_cm)} cm{blk_note}）"
+            )
+        return f"维护空间不足：`{inst}` 维护净空未达标{blk_note}"
+
+    if code == "PERIMETER_ACCESS_FAIL":
+        return f"外围检修不便：`{target}` 维护面朝向内侧或台面纵深过大"
+
+    if code == "EXCEEDS_WORKING_RADIUS":
+        inst = det.get("instance_id") or target.split(":")[-1]
+        near_m = det.get("near_edge_to_rail_m")
+        rad_m = det.get("working_radius_m")
+        if isinstance(near_m, (int, float)) and isinstance(rad_m, (int, float)):
+            return (
+                f"超出工作半径：`{inst}` 距导轨 {round(near_m * 100)} cm，"
+                f"超过半径 {round(rad_m * 100)} cm（需确认人工交接或延长导轨）"
+            )
+        return f"超出工作半径：`{inst}` 超出导轨机械臂额定可达范围"
+
+    if code == "DEVICE_COUNT_SHORTFALL":
+        return f"设备数量不足：`{target}`（{msg}）"
+
+    if code == "MISSING_ELEVATION_Z":
+        return f"缺少高度坐标：`{target}` 仅有平面 (x, y)，发布前需补齐安装高度 z"
+
+    if code in ("HARD_SERVICE_RULE_FAIL", "HARD_RULE_DECLARED_FAIL"):
+        return f"硬性安全规则未通过：`{target}`（{msg}）"
+
+    if code == "SOFT_SERVICE_RULE_FAIL":
+        return f"软性偏好规则未满足：`{target}`（{msg}）"
+
+    if code == "REFERENCE_INTEGRITY_ERROR":
+        return f"配置引用错误：{msg}"
+
+    return f"`{target}`：{msg or code}"
+
+
+def _format_change_line(ch: dict[str, Any]) -> str:
+    iid = str(ch.get("instance_id") or "未知设备")
+    kind = str(ch.get("kind") or "")
+    if kind == "added":
+        return f"- 新增 `{iid}`"
+    if kind == "removed":
+        return f"- 移除 `{iid}`"
+    if kind == "rotated":
+        dyaw = ch.get("delta_yaw_deg")
+        if isinstance(dyaw, (int, float)):
+            return f"- 旋转 `{iid}`：{dyaw:+.0f}°"
+        return f"- 旋转 `{iid}`"
+    if kind == "moved":
+        dxy = ch.get("delta_xy_m")
+        dist_m = ch.get("distance_m")
+        parts: list[str] = []
+        if isinstance(dxy, list) and len(dxy) >= 2:
+            dx_cm, dy_cm = round(float(dxy[0]) * 100), round(float(dxy[1]) * 100)
+            if dx_cm:
+                parts.append(f"{'右' if dx_cm > 0 else '左'}移 {abs(dx_cm)} cm")
+            if dy_cm:
+                parts.append(f"{'上' if dy_cm > 0 else '下'}移 {abs(dy_cm)} cm")
+        elif isinstance(dist_m, (int, float)):
+            parts.append(f"平移 {round(dist_m * 100)} cm")
+        if ch.get("rotated") and isinstance(ch.get("delta_yaw_deg"), (int, float)):
+            parts.append(f"旋转 {ch['delta_yaw_deg']:+.0f}°")
+        desc = "，".join(parts) if parts else "位置调整"
+        return f"- 移动 `{iid}`：{desc}"
+    return f"- 调整 `{iid}`"
+
+
+def _first_problem_device(proposal: dict[str, Any]) -> str:
+    for v in proposal.get("violations") or []:
+        if not isinstance(v, dict):
+            continue
+        det = v.get("details") if isinstance(v.get("details"), dict) else {}
+        cand = det.get("instance_id") or det.get("device_a") or ""
+        if isinstance(cand, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", cand):
+            return cand
+    return ""
+
+
+def format_feishu_card(
+    proposal: dict[str, Any],
+    *,
+    preview_base_url: str = "",
+    station_label: str = "",
+    version_label: str = "",
+    write_enabled: bool = False,
+    dry_run: bool = True,
+) -> str:
     pid = str(proposal.get("proposal_id") or "")[:8]
+    vlabel = version_label or pid
     status = str(proposal.get("status") or "UNKNOWN")
     pub = bool(proposal.get("publishable", False))
     station = station_label or str(proposal.get("station_id") or "")
     mode = str(proposal.get("mode") or "")
     solver = str(proposal.get("solver_status") or "")
+    cand_state = str(proposal.get("candidate_state") or "")
     metrics = proposal.get("metrics") or {}
     bm = metrics.get("before") or {}
     am = metrics.get("after") or {}
     dm = metrics.get("delta") or {}
+    changes = proposal.get("changes") or []
     violations = proposal.get("violations") or []
     relaxations = proposal.get("relaxations") or []
+    coverage = proposal.get("review_coverage") if isinstance(proposal.get("review_coverage"), dict) else {}
+    makespan_coupled = bool(coverage.get("makespan_layout_coupled", False))
     artifacts = proposal.get("artifacts") or {}
     viewer_url = artifacts.get("viewer_url") or (
         f"{preview_base_url.rstrip('/')}/?design={station}&readonly=1" if preview_base_url else ""
     )
+    focus_dev = _first_problem_device(proposal)
+    if viewer_url and focus_dev and "device=" not in viewer_url:
+        sep = "&" if "?" in viewer_url else "?"
+        viewer_url = f"{viewer_url}{sep}device={urllib.parse.quote(focus_dev)}"
 
-    if status == "READY":
-        badge = "READY"
+    if status == "READY" and pub:
+        headline = f"🟢 **通过评审 · `{station}` 方案 {vlabel}**"
     elif status == "PARTIAL":
-        badge = "PARTIAL (not publishable)"
+        headline = f"🟡 **暂不可发布 · `{station}` 方案 {vlabel}**"
     else:
-        badge = f"{status} (not publishable)"
+        headline = f"🔴 **校核未通过 · `{station}` 方案 {vlabel}**"
 
-    lines = [
-        f"**[Layout Proposal] `{pid}` | {badge}**",
-        f"- Station: `{station}` | Mode: `{mode}` | Solver: `{solver}` | `publishable={str(pub).lower()}`",
-        f"- Snapshot SHA: `{str(proposal.get('proposal_sha256') or '')[:16]}...` "
-        f"(base `{str(proposal.get('base_snapshot_sha256') or '')[:12]}...`)",
-        "",
-        "**Metrics Diff (Before -> After)**",
-        f"- Overlaps: {bm.get('active_overlaps', '?')} -> {am.get('active_overlaps', '?')} "
-        f"({_fmt_delta_val(bm.get('active_overlaps'), am.get('active_overlaps'), dm.get('active_overlaps'), signed_int=True)})",
-        f"- Overhangs: {bm.get('overhangs', '?')} -> {am.get('overhangs', '?')} "
-        f"({_fmt_delta_val(bm.get('overhangs'), am.get('overhangs'), dm.get('overhangs'), signed_int=True)})",
-        f"- Occlusions: {bm.get('occlusions', '?')} -> {am.get('occlusions', '?')} "
-        f"({_fmt_delta_val(bm.get('occlusions'), am.get('occlusions'), dm.get('occlusions'), signed_int=True)})",
-        f"- Ergonomics violations: {bm.get('ergonomics_violations', '?')} -> {am.get('ergonomics_violations', '?')} "
-        f"({_fmt_delta_val(bm.get('ergonomics_violations'), am.get('ergonomics_violations'), dm.get('ergonomics_violations'), signed_int=True)})",
-        f"- Rail travel (m): {_fmt_val(bm.get('rail_travel_m'))} -> {_fmt_val(am.get('rail_travel_m'))} "
-        f"({_fmt_delta_val(bm.get('rail_travel_m'), am.get('rail_travel_m'), dm.get('rail_travel_m'))})",
-        f"- Makespan (h): {_fmt_val(bm.get('makespan_h'))} -> {_fmt_val(am.get('makespan_h'))} "
-        f"({_fmt_delta_val(bm.get('makespan_h'), am.get('makespan_h'), dm.get('makespan_h'))})",
-    ]
-    if relaxations:
-        lines.append(
-            f"- Soft constraint relaxations: {len(relaxations)} "
-            "(hard safety constraints are never relaxed; proposal remains non-publishable)"
+    lines = [headline, ""]
+
+    # 1. What changed (scannable in 2 seconds on mobile)
+    lines.append("**本次改动**")
+    if cand_state in ("NO_CANDIDATE", "INVALID_GEOMETRY"):
+        lines.append("- ⚠️ 未生成有效候选布局，无法与基线对比。")
+    elif changes:
+        for ch in changes[:6]:
+            lines.append(_format_change_line(ch))
+        if len(changes) > 6:
+            lines.append(f"- …等共 {len(changes)} 台设备有调整，其余设备位置不变")
+    else:
+        lines.append("- 仅校核当前布局，未调整设备位置。")
+
+    # 2. Meaningful metric changes (hide noisy all-zero rows & uncoupled makespan deltas)
+    metric_lines: list[str] = []
+    for label, key in [
+        ("设备重叠", "active_overlaps"),
+        ("超出台面", "overhangs"),
+        ("导轨遮挡", "occlusions"),
+        ("维护违规", "ergonomics_violations"),
+    ]:
+        bv, av = bm.get(key), am.get(key)
+        if bv not in (None, 0) or av not in (None, 0):
+            metric_lines.append(f"- {label}：{bv} → {av}（{_fmt_delta_val(bv, av, dm.get(key), signed_int=True)}）")
+    if bm.get("rail_travel_m") is not None or am.get("rail_travel_m") is not None:
+        metric_lines.append(
+            f"- 导轨行程：{_fmt_val(bm.get('rail_travel_m'), ' m')} → {_fmt_val(am.get('rail_travel_m'), ' m')}"
+            f"（{_fmt_delta_val(bm.get('rail_travel_m'), am.get('rail_travel_m'), dm.get('rail_travel_m'))}）"
         )
-    if violations:
+    if am.get("makespan_h") is not None:
+        if makespan_coupled:
+            metric_lines.append(
+                f"- 预计工时：{_fmt_val(bm.get('makespan_h'), ' h')} → {_fmt_val(am.get('makespan_h'), ' h')}"
+                f"（{_fmt_delta_val(bm.get('makespan_h'), am.get('makespan_h'), dm.get('makespan_h'))}）"
+            )
+        else:
+            metric_lines.append(f"- 预计工时：{am.get('makespan_h')} h（⚠️ 未按新布局行程重算）")
+    if metric_lines:
         lines.append("")
-        lines.append(f"**Violations ({len(violations)} total, showing up to 5)**")
-        for v in violations[:5]:
-            lines.append(f"- [{v.get('severity')}] `{v.get('code')}` @ `{v.get('target')}`: {v.get('message')}")
-    else:
-        lines.append("- **Violations: 0**")
+        lines.append("**关键变化**")
+        lines.extend(metric_lines)
 
-    if viewer_url:
-        lines.append(f"\nRead-only 3D preview: {viewer_url}")
-    lines.append(
-        "\nNotice: Planning estimate / envelope check only (not physically calibrated); "
-        "**contains no controlled raw CAD/3D engineering originals**."
-    )
-    if pub:
-        lines.append(
-            f"\nTo approve (with CAS snapshot check), reply by **quoting this exact message** with: "
-            f"`confirm {pid}` (or `确认 {pid}`)"
-        )
+    # 3. Plain-Chinese issues to fix
+    lines.append("")
+    if violations:
+        lines.append(f"**需要解决 {len(violations)} 个问题**（显示前 5 项）")
+        for v in violations[:5]:
+            sev_icon = "🔴" if v.get("severity") == "HARD" else "🟠"
+            lines.append(f"- {sev_icon} {translate_violation_human(v)}")
     else:
-        lines.append("\nThis proposal has `publishable=false` (read-only review only; write approval is blocked).")
+        lines.append("**问题排查**：✅ 0 项违规")
+    if relaxations:
+        lines.append(f"- ℹ️ 已标记 {len(relaxations)} 项软偏好放宽预览（硬安全规则零放宽，仍不可发布）")
+
+    # 4. Honest check coverage + read-only 3D link
+    lines.append("")
+    cov_parts = ["✅ 重叠/悬挑/遮挡/净空已验"]
+    if not makespan_coupled:
+        cov_parts.append("⚪ 工时未随布局重算")
+    cov_parts.append("⚪ 真机运动未验")
+    lines.append("检查范围：" + " ｜ ".join(cov_parts))
+    if viewer_url:
+        tip = f"（定位 `{focus_dev}`）" if focus_dev else ""
+        lines.append(f"只读 3D 预览{tip}：{viewer_url}")
+
+    # 5. Crystal-clear master-table status & next action
+    lines.append("")
+    if write_enabled and not dry_run:
+        lines.append("📝 正式审批模式（确认后进入待写队列，含版本冲突校验）；不含任何原始 CAD/3D 工程原件。")
+    else:
+        lines.append("🔒 **试运行模式：确认后仅记录审批意见，主表尚未修改**；不含任何原始 CAD/3D 工程原件。")
+
+    if pub:
+        lines.append(f"👉 如需确认，请**引用本条评审卡片**回复：`确认 {vlabel}`（也兼容 `确认 {pid}`）")
+    else:
+        lines.append("⛔ 当前方案暂不可发布，请先解决上述问题后再重新校核。")
+
+    # 6. Technical audit footer tucked on one compact line
+    base_short = str(proposal.get("base_snapshot_sha256") or "")[:8]
+    lines.append("")
+    lines.append(
+        f"技术详情：方案 `{vlabel}` ｜ ID `{pid}` ｜ 基准 `{base_short}` ｜ 模式 `{mode}` ｜ 求解 `{solver}` ｜ publishable={str(pub).lower()}"
+    )
     return "\n".join(lines)
 
 
@@ -495,8 +707,10 @@ def _persist_proposal_index(
     *,
     chat_id: str,
     source_message_id: str,
-    sent_message_id: str | None,
+    review_card_message_id: str | None,
+    preview_image_message_id: str | None,
     sent_to_feishu: bool,
+    version_label: str,
     proposal: dict[str, Any],
 ) -> Path:
     """Persist proposal index keyed by FULL proposal_sha256 without refreshing TTL on replay."""
@@ -521,14 +735,25 @@ def _persist_proposal_index(
             created_epoch = float(existing.get("created_epoch") or time.time())
             created_at = str(existing.get("created_at") or proposal.get("created_at") or "")
             was_sent = bool(existing.get("sent_to_feishu", False)) or sent_to_feishu
-            final_sent_mid = existing.get("sent_message_id") or sent_message_id
+            final_card_mid = existing.get("review_card_message_id") or existing.get("sent_message_id") or review_card_message_id
+            final_img_mid = existing.get("preview_image_message_id") or preview_image_message_id
+            if was_sent and final_card_mid:
+                delivery_state = "DELIVERED"
+            elif was_sent:
+                delivery_state = "QUEUED"
+            else:
+                delivery_state = "DRY_RUN"
 
             rec = {
                 "chat_id": chat_id,
                 "source_message_id": existing.get("source_message_id") or source_message_id,
-                "sent_message_id": final_sent_mid,
+                "review_card_message_id": final_card_mid,
+                "preview_image_message_id": final_img_mid,
+                "sent_message_id": final_card_mid,
                 "sent_to_feishu": was_sent,
                 "delivery_mode": "sent" if was_sent else "dry_run",
+                "delivery_state": delivery_state,
+                "version_label": existing.get("version_label") or version_label,
                 "job_id": proposal["job_id"],
                 "proposal_id": pid,
                 "proposal_sha256": full_sha,
@@ -545,8 +770,8 @@ def _persist_proposal_index(
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
-def _extract_sent_message_id(stdout: str) -> str | None:
-    """Parse Feishu message_id from lark-cli JSON output if present."""
+def _extract_delivery_receipt(stdout: str) -> tuple[str | None, str | None]:
+    """Parse (review_card_message_id, preview_image_message_id) from delivery script JSON output."""
     for line in reversed((stdout or "").splitlines()):
         line = line.strip()
         if not line.startswith("{"):
@@ -556,11 +781,16 @@ def _extract_sent_message_id(stdout: str) -> str | None:
         except ValueError:
             continue
         if isinstance(obj, dict):
+            card_mid = obj.get("review_card_message_id")
+            img_mid = obj.get("preview_image_message_id")
+            if isinstance(card_mid, str) and MSG_RE.match(card_mid):
+                valid_img = img_mid if (isinstance(img_mid, str) and MSG_RE.match(img_mid)) else None
+                return card_mid, valid_img
             data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
             mid = data.get("message_id") if isinstance(data, dict) else None
             if isinstance(mid, str) and MSG_RE.match(mid):
-                return mid
-    return None
+                return mid, None
+    return None, None
 
 
 def main() -> int:
@@ -662,15 +892,22 @@ def main() -> int:
         img_path = out_dir / "before_after.png"
         img_path.write_bytes(img_bytes)
 
+    station_name = bound_station or str(proposal.get("station_id"))
+    version_label = assign_or_lookup_version_label(state_dir, station_name, str(proposal["proposal_sha256"]))
+    should_send = bool(args.send and not args.dry_run and not policy["dry_run"])
+
     card_md = format_feishu_card(
         proposal,
         preview_base_url=args.preview_url,
-        station_label=bound_station or str(proposal.get("station_id")),
+        station_label=station_name,
+        version_label=version_label,
+        write_enabled=bool(policy["write_enabled"]),
+        dry_run=not should_send,
     )
     (out_dir / "card.md").write_text(card_md + "\n", encoding="utf-8")
 
-    should_send = bool(args.send and not args.dry_run and not policy["dry_run"])
-    sent_message_id: str | None = None
+    review_card_mid: str | None = None
+    preview_img_mid: str | None = None
     if should_send:
         if not CHAT_RE.match(args.chat) or not MSG_RE.match(args.message):
             raise ValueError("--send requires valid oc_... --chat and om_... --message")
@@ -683,7 +920,7 @@ def main() -> int:
                 cp = subprocess.run(
                     [
                         str(bot_root / "scripts" / "feishu-send-image.sh"),
-                        "--reply",
+                        "--card-reply",
                         args.chat,
                         args.message,
                         str(img_path),
@@ -701,7 +938,7 @@ def main() -> int:
                     text=True,
                     check=True,
                 )
-            sent_message_id = _extract_sent_message_id(cp.stdout)
+            review_card_mid, preview_img_mid = _extract_delivery_receipt(cp.stdout)
         except Exception:
             _release_rate_limit(state_dir, args.chat, rate_slot_id)
             raise
@@ -711,8 +948,10 @@ def main() -> int:
         state_dir,
         chat_id=args.chat,
         source_message_id=args.message,
-        sent_message_id=sent_message_id,
+        review_card_message_id=review_card_mid,
+        preview_image_message_id=preview_img_mid,
         sent_to_feishu=should_send,
+        version_label=version_label,
         proposal=proposal,
     )
 
@@ -721,7 +960,11 @@ def main() -> int:
         "ok": True,
         "sent_to_feishu": should_send,
         "dry_run": not should_send,
-        "sent_message_id": sent_message_id,
+        "delivery_state": "DELIVERED" if (should_send and review_card_mid) else ("QUEUED" if should_send else "DRY_RUN"),
+        "sent_message_id": review_card_mid,
+        "review_card_message_id": review_card_mid,
+        "preview_image_message_id": preview_img_mid,
+        "version_label": version_label,
         "chat_id": args.chat,
         "station_id": proposal["station_id"],
         "job_id": job_id,

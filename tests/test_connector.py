@@ -419,6 +419,56 @@ class ConnectorTests(unittest.TestCase):
         self.assertIn("create", cmd)
         self.assertIn("GoGoGo", " ".join(cmd))
 
+    def test_context_messages_zero_suppresses_inline_history_and_quoted(self):
+        connector.CONTEXT_MESSAGES = 0
+        inline = [{"sender": "Alice", "text": f"msg-{i}"} for i in range(28)]
+        ev = self.event(
+            mid="om_InlineZero1",
+            context_messages=inline,
+            quoted_message={"sender": "Bob", "text": "secret quoted text"},
+        )
+        path = connector.write_inbox(ev)
+        self.assertTrue(path)
+        text = Path(path).read_text(encoding="utf-8")
+        self.assertNotIn("msg-27", text)
+        self.assertNotIn("secret quoted text", text)
+
+    def test_inline_context_strictly_respects_context_messages_cap(self):
+        connector.CONTEXT_MESSAGES = 3
+        inline = [{"sender": "Alice", "text": f"hist-{i}"} for i in range(25)]
+        ev = self.event(mid="om_InlineCap1", context_messages=inline)
+        path = connector.write_inbox(ev)
+        self.assertTrue(path)
+        text = Path(path).read_text(encoding="utf-8")
+        self.assertIn("hist-24", text)
+        self.assertIn("hist-22", text)
+        self.assertNotIn("hist-21", text)
+        self.assertNotIn("hist-10", text)
+
+    def test_thread_lookup_failure_never_widens_to_whole_group(self):
+        connector.CONTEXT_MESSAGES = 10
+        called_cmds = []
+
+        def fake_lark_json(*args, **_kwargs):
+            called_cmds.append(args)
+            return None
+
+        ev = self.event(
+            mid="om_ThreadFail1",
+            chat="oc_GroupBusy1",
+            chat_type="group",
+            thread_id="omt_ThreadOnly1",
+            mentions=[{"id": "ou_Bot1234"}],
+            content='{"text":"@Helper any update?"}',
+        )
+        with mock.patch.object(connector, "_lark_json", side_effect=fake_lark_json):
+            path = connector.write_inbox(ev)
+        self.assertTrue(path)
+        self.assertTrue(any("+threads-messages-list" in c for c in called_cmds))
+        self.assertFalse(any("+chat-messages-list" in c for c in called_cmds))
+        text = Path(path).read_text(encoding="utf-8")
+        self.assertIn("thread context unavailable", text)
+
 
 if __name__ == "__main__":
     unittest.main()

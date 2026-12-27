@@ -254,7 +254,7 @@ class LayoutWorkflowTests(unittest.TestCase):
             fake_img.write_text(
                 "#!/usr/bin/env bash\n"
                 f"printf '%s\\n' \"$*\" >> {json.dumps(str(send_log))}\n"
-                f"printf '{{\"code\":0,\"data\":{{\"message_id\":\"{sent_mid}\"}}}}\\n'\n",
+                f"printf '{{\"preview_image_message_id\":\"om_ImgPrev1\",\"review_card_message_id\":\"{sent_mid}\",\"message_id\":\"{sent_mid}\"}}\\n'\n",
                 encoding="utf-8",
             )
         fake_img.chmod(0o755)
@@ -800,6 +800,225 @@ class LayoutWorkflowTests(unittest.TestCase):
         }
         out = subprocess.check_output([str(wrapper), "ping"], env=env, text=True)
         self.assertIn("HTTP= HTTPS=http://127.0.0.1:8080", out)
+
+    def test_human_version_label_chinese_card_and_violation_translation(self) -> None:
+        proposal = {
+            "proposal_id": "a1b2c3d4",
+            "proposal_sha256": "a1b2c3d4" + "0" * 56,
+            "base_snapshot_sha256": "f" * 64,
+            "station_id": "station-alpha",
+            "mode": "derive",
+            "solver_status": "FEASIBLE",
+            "candidate_state": "CANDIDATE_AVAILABLE",
+            "status": "BLOCKED",
+            "publishable": False,
+            "changes": [
+                {"kind": "moved", "instance_id": "mixer_1", "delta_xy_m": [0.2, 0.0], "distance_m": 0.2, "rotated": True, "delta_yaw_deg": 90.0},
+                {"kind": "added", "instance_id": "sealer_1"},
+            ],
+            "metrics": {
+                "before": {"active_overlaps": 0, "overhangs": 0, "occlusions": 0, "ergonomics_violations": 0, "rail_travel_m": 2.4, "makespan_h": 1.5},
+                "after": {"active_overlaps": 0, "overhangs": 0, "occlusions": 1, "ergonomics_violations": 1, "rail_travel_m": 1.8, "makespan_h": 1.5},
+                "delta": {"active_overlaps": 0, "overhangs": 0, "occlusions": 1, "ergonomics_violations": 1, "rail_travel_m": -0.6, "makespan_h": 0.0},
+            },
+            "review_coverage": {"makespan_layout_coupled": False},
+            "violations": [
+                {
+                    "code": "SERVICE_CLEARANCE_FAIL",
+                    "severity": "HARD",
+                    "target": "sealer_1",
+                    "message": "gap too small",
+                    "details": {"instance_id": "sealer_1", "required_m": 0.6, "actual_min_gap_m": 0.42, "blockers": ["mixer_1"]},
+                },
+                {
+                    "code": "RAIL_LINE_OF_SIGHT_OCCLUDED",
+                    "severity": "HARD",
+                    "target": "rail_1:stacker_1",
+                    "message": "occluded",
+                    "details": {"instance_id": "stacker_1", "blockers": ["mixer_1"]},
+                },
+            ],
+            "artifacts": {"viewer_url": "http://127.0.0.1:9999/?design=station-alpha&readonly=1"},
+        }
+        v1 = proposal_cli.assign_or_lookup_version_label(self.base / "st", "station-alpha", proposal["proposal_sha256"])
+        v1_again = proposal_cli.assign_or_lookup_version_label(self.base / "st", "station-alpha", proposal["proposal_sha256"])
+        v2 = proposal_cli.assign_or_lookup_version_label(self.base / "st", "station-alpha", "b" * 64)
+        self.assertEqual(v1, "V1")
+        self.assertEqual(v1_again, "V1")
+        self.assertEqual(v2, "V2")
+
+        card = proposal_cli.format_feishu_card(
+            proposal,
+            station_label="station-alpha",
+            version_label=v1,
+            write_enabled=False,
+            dry_run=True,
+        )
+        self.assertIn("方案 V1", card)
+        self.assertIn("右移 20 cm", card)
+        self.assertIn("旋转 +90°", card)
+        self.assertIn("新增 `sealer_1`", card)
+        self.assertIn("维护空间不足：`sealer_1` 维护侧仅剩 42 cm（要求 60 cm，差 18 cm，被 `mixer_1` 挡住）", card)
+        self.assertIn("导轨被挡：`stacker_1`", card)
+        self.assertIn("未按新布局行程重算", card)
+        self.assertIn("主表尚未修改", card)
+        self.assertIn("device=sealer_1", card)
+
+    def test_confirm_by_version_label_and_reject_quoting_image_or_source(self) -> None:
+        data_root = self.base / "data-vlabel"
+        ok_bot, _ = self._make_fake_bot_root(fail_send=False, sent_mid="om_CardReal1")
+        env = dict(
+            os.environ,
+            BOT_SKIP_DOTENV="1",
+            BOT_DATA_ROOT=str(data_root),
+            LAYOUT_ENGINE_URL=self.engine.url,
+            STATION_GROUPS_CONFIG=str(self.config_yaml),
+        )
+        res = subprocess.run(
+            [
+                str(ok_bot / "scripts/layout/run-proposal.sh"),
+                "--chat",
+                "oc_Live1",
+                "--message",
+                "om_OrigReq1",
+                "--input",
+                str(self.payload_file),
+                "--send",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(summary["version_label"], "V1")
+        self.assertEqual(summary["review_card_message_id"], "om_CardReal1")
+        self.assertEqual(summary["preview_image_message_id"], "om_ImgPrev1")
+        self.assertEqual(summary["delivery_state"], "DELIVERED")
+        base_sha = self.engine.jobs[summary["job_id"]]["base_snapshot_sha256"]
+
+        # Quoting preview image MUST fail with clear Chinese guidance.
+        rc_img, out_img = confirm_proposal.process_confirmation(
+            chat_id="oc_Live1",
+            sender_open_id="ou_Owner1",
+            text="确认 V1",
+            quoted_proposal_id="V1",
+            quoted_message_id="om_ImgPrev1",
+            current_base_snapshot_sha256=base_sha,
+            config_path=self.config_yaml,
+            work_root=data_root,
+        )
+        self.assertEqual(rc_img, 4)
+        self.assertEqual(out_img["code"], "QUOTED_IMAGE_NOT_CARD")
+        self.assertIn("预览图片", out_img["user_message"])
+
+        # Quoting user's original question MUST fail with QUOTED_SOURCE_NOT_CARD.
+        rc_src, out_src = confirm_proposal.process_confirmation(
+            chat_id="oc_Live1",
+            sender_open_id="ou_Owner1",
+            text="确认 V1",
+            quoted_proposal_id="V1",
+            quoted_message_id="om_OrigReq1",
+            current_base_snapshot_sha256=base_sha,
+            config_path=self.config_yaml,
+            work_root=data_root,
+        )
+        self.assertEqual(rc_src, 4)
+        self.assertEqual(out_src["code"], "QUOTED_SOURCE_NOT_CARD")
+        self.assertIn("原始提问", out_src["user_message"])
+
+        # Quoting the actual review card with `确认 V1。` succeeds!
+        rc_ok, out_ok = confirm_proposal.process_confirmation(
+            chat_id="oc_Live1",
+            sender_open_id="ou_Owner1",
+            text="确认 V1。",
+            quoted_proposal_id=summary["proposal_id"],
+            quoted_message_id="om_CardReal1",
+            current_base_snapshot_sha256=base_sha,
+            config_path=self.config_yaml,
+            work_root=data_root,
+        )
+        self.assertEqual(rc_ok, 0, out_ok)
+        self.assertEqual(out_ok["state"], "APPROVED_PENDING_WRITER")
+        self.assertIn("方案 V1", out_ok["user_message"])
+
+    def test_worker_complete_immediate_notification_and_freshness_gates(self) -> None:
+        work_dir = self.base / "worker-work"
+        outbox_dir = self.base / "worker-outbox"
+        env = dict(
+            os.environ,
+            BOT_SKIP_DOTENV="1",
+            BOT_ROOT=str(ROOT),
+            BOT_WORK_DIR=str(work_dir),
+            FEISHU_OUTBOX_DIR=str(outbox_dir),
+        )
+
+        # 1. Fresh successful worker immediately queues an exact-ID reply mentioning sender.
+        res_path = work_dir / "t-fast-1" / "RESULT.md"
+        ok_cmd = [
+            str(ROOT / "scripts/run-worker.sh"),
+            "--task-id",
+            "t-fast-1",
+            "--chat",
+            "oc_Canary1",
+            "--message",
+            "om_SrcFast1",
+            "--sender",
+            "ou_Owner1",
+            "--sender-name",
+            "Alice",
+            "--title",
+            "工站校核",
+            "--",
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(res_path)!r}).write_text('全部 3 项指标通过', encoding='utf-8')",
+        ]
+        r_ok = subprocess.run(ok_cmd, env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        st_ok = json.loads(r_ok.stdout)
+        self.assertEqual(st_ok["status"], "COMPLETED")
+        self.assertTrue(st_ok["notified"])
+        replies = list(outbox_dir.glob("*_reply.md"))
+        self.assertEqual(len(replies), 1)
+        reply_text = replies[0].read_text(encoding="utf-8")
+        self.assertIn("feishu_chat_id: oc_Canary1", reply_text)
+        self.assertIn("feishu_message_id: om_SrcFast1", reply_text)
+        self.assertIn('<at user_id="ou_Owner1">Alice</at>', reply_text)
+        self.assertIn("全部 3 项指标通过", reply_text)
+
+        # 2. Stale RESULT.md (older than task start) fails verification and reports clear 3-part failure.
+        stale_dir = work_dir / "t-stale-1"
+        stale_dir.mkdir(parents=True)
+        stale_res = stale_dir / "RESULT.md"
+        stale_res.write_text("old stale output", encoding="utf-8")
+        old_ts = time.time() - 120
+        os.utime(stale_res, (old_ts, old_ts))
+        r_stale = subprocess.run(
+            [
+                str(ROOT / "scripts/run-worker.sh"),
+                "--task-id",
+                "t-stale-1",
+                "--chat",
+                "oc_Canary1",
+                "--message",
+                "om_SrcStale1",
+                "--dry-run",
+                "--",
+                sys.executable,
+                "-c",
+                "print('did not write fresh result')",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_stale.returncode, 1)
+        st_stale = json.loads(r_stale.stdout)
+        self.assertEqual(st_stale["verification_code"], "RESULT_STALE")
+        self.assertFalse(st_stale["notified"])
 
 
 if __name__ == "__main__":

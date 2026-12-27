@@ -3,6 +3,7 @@
 #
 # Usage:
 #   scripts/feishu-send-image.sh --reply <feishu_chat_id> <feishu_message_id> <image_path> [caption]
+#   scripts/feishu-send-image.sh --card-reply <feishu_chat_id> <feishu_message_id> <image_path> <card_markdown>
 #   scripts/feishu-send-image.sh --user <open_id> <image_path> [caption]
 #   scripts/feishu-send-image.sh --chat <chat_id> <image_path> [caption]
 #
@@ -28,10 +29,14 @@ IMG_PATH=""
 CAPTION=""
 
 case "$MODE" in
-  --reply)
+  --reply|--card-reply)
     CHAT_ID="${1:-}"; MSG_ID="${2:-}"; IMG_PATH="${3:-}"; CAPTION="${4:-}"
     if ! [[ "$CHAT_ID" =~ ^oc_[A-Za-z0-9]+$ ]] || ! [[ "$MSG_ID" =~ ^om_[A-Za-z0-9]+$ ]]; then
-      echo "error: --reply requires valid oc_... chat_id and om_... message_id" >&2
+      echo "error: ${MODE} requires valid oc_... chat_id and om_... message_id" >&2
+      exit 2
+    fi
+    if [ "$MODE" = "--card-reply" ] && [ -z "$CAPTION" ]; then
+      echo "error: --card-reply requires non-empty card markdown text" >&2
       exit 2
     fi
     ;;
@@ -70,6 +75,40 @@ if [ -n "${LARK_CLI_PROFILE:-}" ]; then
   LARK_CMD+=(--profile "$LARK_CLI_PROFILE")
 fi
 export LARK_CLI_NO_PROXY="${LARK_CLI_NO_PROXY:-1}"
+
+if [ "$MODE" = "--card-reply" ]; then
+  # Send preview image first, then send review card directly so caller receives BOTH exact message IDs.
+  img_json="$("${LARK_CMD[@]}" im +messages-reply --as bot --message-id "$MSG_ID" --image "$IMG_PATH" --format json)"
+  card_json="$("${LARK_CMD[@]}" im +messages-reply --as bot --message-id "$MSG_ID" --markdown "$CAPTION" --format json)"
+  python3 - "$img_json" "$card_json" <<'PY'
+import json, sys
+
+def extract_mid(raw):
+    for line in reversed((raw or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+            mid = data.get("message_id") if isinstance(data, dict) else None
+            if isinstance(mid, str) and mid.startswith("om_"):
+                return mid
+    return None
+
+img_mid = extract_mid(sys.argv[1])
+card_mid = extract_mid(sys.argv[2])
+print(json.dumps({
+    "preview_image_message_id": img_mid,
+    "review_card_message_id": card_mid,
+    "message_id": card_mid,
+}, ensure_ascii=False))
+PY
+  exit 0
+fi
 
 if [ -n "$CAPTION" ]; then
   if [ "$MODE" = "--reply" ]; then
